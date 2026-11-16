@@ -21,6 +21,7 @@ SETTINGS = {
     "config": "let the program read and write your ~/.config/<app>, if it exists (default: on)",
     "vm-emulator": "run the program in a terminal window (an xterm, shown in the Xephyr window) (default: off)",
     "host-emulator": "run the program in a window of a shared LXTerminal on your side, the VM running only the program (default: off)",
+    "net": "let the program use the network on every run, without --net (default: off)",
 }
 VALUES = {"on": True, "off": False, "default": None}
 
@@ -69,6 +70,9 @@ def install(args):
     except BaseException:
         app.remove()
         raise
+    if args.allow_net:
+        app.set_setting("net", True)
+        log(f"{name} may use the network (change it with: pip-vm set {name} net off)")
     if args.host_emulator:
         app.set_setting("host-emulator", True)
         log(f"{name} will run in a window of a shared LXTerminal on your side "
@@ -105,6 +109,12 @@ def feature_wanted(setting, flag, app, minimum, what):
                         f"reinstall it: {reinstall_hint(app)}")
         return False
     return wanted
+
+
+def net_wanted(flag, app):
+    """Whether this run may use the network: --net / --no-net, then the app's saved setting
+    (`pip-vm set NAME net on`, or `install --allow-net`), then the default: no."""
+    return flag if flag is not None else bool(app.setting("net", False))
 
 
 def xephyr_wanted(flag, app):
@@ -204,7 +214,7 @@ def run(args):
         raise Error(f"{app.name} runs in a terminal window, which is shown through Xephyr, "
                     f"so it cannot be run with --no-xephyr")
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs:
-        with Machine(app.disk, logs, key=key, net=args.net, snapshot=True, memory=args.memory,
+        with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
                      cpus=args.cpus, shares=[config] if config else []) as machine:
             machine.wait_ready()
             machine.mount_shares()
@@ -316,7 +326,8 @@ def list_apps(args):
     for app in apps.installed():
         saved = app.setting("xephyr")
         xephyr_state = "default" if saved is None else ("on" if saved else "off")
-        print(f"{app.name}\t{app.spec()}\t{' '.join(app.exes())}\txephyr {xephyr_state}")
+        print(f"{app.name}\t{app.spec()}\t{' '.join(app.exes())}\txephyr {xephyr_state}"
+              f"\tnet {'on' if net_wanted(None, app) else 'off'}")
     return 0
 
 
@@ -337,6 +348,9 @@ def parser():
     installer.add_argument("package", help="A pip requirement, e.g. cowsay or 'httpie==3.2.2'; or the directory of "
                                            "a local project (./dir, ~/dir or /path/dir), which is built inside the VM")
     installer.add_argument("--name", help="Name for the app (default: the package name)")
+    installer.add_argument("--allow-net", action="store_true",
+                           help="Let the app use the network every time it runs (the install itself always has it). "
+                                "Remembered. Change it later with `pip-vm set NAME net on|off`")
     installer.add_argument("--host-emulator", action="store_true",
                            help="Run this app in a window of a shared LXTerminal on your side (the VM runs only the "
                                 "program, over ssh). Remembered. Change it later with `pip-vm set NAME host-emulator on|off`")
@@ -347,7 +361,9 @@ def parser():
     sizes(installer)
 
     runner = sub.add_parser("run", help="Start a fresh VM and run the program in it; options go before NAME")
-    runner.add_argument("--net", action="store_true", help="Give the program internet access (none by default)")
+    runner.add_argument("--net", action=argparse.BooleanOptionalAction, default=None,
+                        help="Give the program internet access, or not. Without this, the app's saved setting is "
+                             "used (see `pip-vm set`, `install --allow-net`), and then the default: none")
     runner.add_argument("--exe", help="The program to run (default: the app's name)")
     runner.add_argument("--shell", action="store_true", help="Open a shell in the VM instead")
     runner.add_argument("--host-emulator", action=argparse.BooleanOptionalAction, default=None,

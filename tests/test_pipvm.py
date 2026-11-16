@@ -290,6 +290,45 @@ class XephyrSetting(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class NetSetting(XephyrSetting):
+    def net_of_run(self, *options):
+        """Whether the machine of a run was given the network."""
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, \
+             patch("pipvm.cli.run_with_display", return_value=0):
+            cli.run(cli.parser().parse_args(["run", *options, "tool"]))
+        return machine.call_args.kwargs["net"]
+
+    def set_net(self, value):
+        cli.set_setting(cli.parser().parse_args(["set", "tool", "net", value]))
+
+    def test_no_network_by_default(self):
+        self.assertFalse(self.net_of_run())
+
+    def test_the_flag_gives_the_network(self):
+        self.assertTrue(self.net_of_run("--net"))
+
+    def test_the_saved_setting_gives_the_network(self):
+        self.set_net("on")
+        self.assertTrue(self.net_of_run())
+
+    def test_no_net_beats_the_saved_setting(self):
+        self.set_net("on")
+        self.assertFalse(self.net_of_run("--no-net"))
+
+    def test_default_forgets_the_saved_setting(self):
+        self.set_net("on")
+        self.set_net("default")
+        self.assertFalse(self.net_of_run())
+
+    def test_list_shows_the_network(self):
+        self.set_net("on")
+        with patch("builtins.print") as shown:
+            cli.list_apps(None)
+        self.assertIn("net on", shown.call_args.args[0])
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
 class ConfigDirectory(XephyrSetting):
     """~/.config/<app> from the host, shared with the program read-write. Reuses the setup of XephyrSetting."""
 
