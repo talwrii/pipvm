@@ -122,13 +122,27 @@ class MachineCommand(unittest.TestCase):
         self.assertIn("ExitOnForwardFailure=yes", command)   # no silent run without a display
         self.assertTrue(command[-1].startswith("DISPLAY=:0 "))
 
-    def test_the_readiness_probe_makes_the_directory_for_the_display_socket(self):
+    def test_the_readiness_probe_makes_the_directories_for_forwarded_sockets(self):
         machine = self.machine()
         machine.proc = type("Running", (), {"poll": lambda self: None})()
         with patch("subprocess.run") as run:
             run.return_value.returncode = 0
             machine.wait_ready()
-        self.assertEqual(run.call_args.args[0][-1], "mkdir -p /tmp/.X11-unix")
+        self.assertEqual(run.call_args.args[0][-1], "mkdir -p /tmp/.X11-unix /tmp/.pip-vm")
+
+    def test_other_sockets_are_forwarded_beside_the_display(self):
+        command = self.machine().run_command(
+            ["tool"], x_socket="/tmp/.X11-unix/X93",
+            forwards=[("/tmp/.pip-vm/hostrun.sock", "/run/user/1/pip-vm-hostrun/tool/hostrun.sock")])
+        forwarded = [command[i + 1] for i, word in enumerate(command) if word == "-R"]
+        self.assertEqual(forwarded, ["/tmp/.X11-unix/X0:/tmp/.X11-unix/X93",
+                                     "/tmp/.pip-vm/hostrun.sock:/run/user/1/pip-vm-hostrun/tool/hostrun.sock"])
+        self.assertEqual(command.count("ExitOnForwardFailure=yes"), 1)
+
+    def test_a_forward_works_without_a_display(self):
+        command = self.machine().run_command(["tool"], forwards=[("/tmp/.pip-vm/a.sock", "/h/a.sock")])
+        self.assertEqual(command[command.index("-R") + 1], "/tmp/.pip-vm/a.sock:/h/a.sock")
+        self.assertFalse(command[-1].startswith("DISPLAY="))
 
     def test_shell_gets_a_terminal(self):
         command = self.machine().run_command([], tty=True)
@@ -326,6 +340,46 @@ class NetSetting(XephyrSetting):
         with patch("builtins.print") as shown:
             cli.list_apps(None)
         self.assertIn("net on", shown.call_args.args[0])
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class HostrunSetting(XephyrSetting):
+    def run_plain(self, *options):
+        """Run the app without a display, with a fake hostrun server; returns the call to Machine.run."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def server(name):
+            yield Path(f"/run/user/1/pip-vm-hostrun/{name}/hostrun.sock")
+
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, patch("pipvm.cli.hostrun_server", server):
+            plain = machine.return_value.__enter__.return_value.run
+            plain.return_value = 0
+            cli.run(cli.parser().parse_args(["run", "--no-xephyr", *options, "tool"]))
+        return plain.call_args
+
+    def test_off_by_default(self):
+        call = self.run_plain()
+        self.assertEqual(call.kwargs["forwards"], [])
+        self.assertEqual(call.kwargs["env"], {})
+
+    def test_the_flag_forwards_the_socket_and_names_it(self):
+        call = self.run_plain("--hostrun")
+        self.assertEqual(call.kwargs["forwards"],
+                         [(cli.HOSTRUN_GUEST_SOCKET, "/run/user/1/pip-vm-hostrun/tool/hostrun.sock")])
+        self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
+
+    def test_the_saved_setting_and_no_hostrun(self):
+        cli.set_setting(cli.parser().parse_args(["set", "tool", "hostrun", "on"]))
+        self.assertTrue(self.run_plain().kwargs["forwards"])
+        self.assertEqual(self.run_plain("--no-hostrun").kwargs["forwards"], [])
+
+    def test_a_missing_hostrun_binary_is_explained(self):
+        with patch("shutil.which", return_value=None), self.assertRaises(Error) as caught:
+            with cli.hostrun_server("tool"):
+                pass
+        self.assertIn("pip-vm-hostrun", str(caught.exception))
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")

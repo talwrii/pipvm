@@ -1,0 +1,62 @@
+import argparse
+import sys
+
+from .client import run
+from .common import Denied, HostrunError
+from .server import Server, command_approver, tty_approver
+
+
+def client_main(argv=None):
+    """`hostrun CMD ARGS...`: run it on the host if jailed, else here."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv:
+        print("usage: hostrun CMD [ARGS...]", file=sys.stderr)
+        return 2
+    try:
+        return run(argv).returncode
+    except Denied as e:
+        print(f"hostrun: {e}", file=sys.stderr)
+        return 126
+    except HostrunError as e:
+        print(f"hostrun: {e}", file=sys.stderr)
+        return 127
+    except FileNotFoundError:
+        print(f"hostrun: command not found: {argv[0]}", file=sys.stderr)
+        return 127
+
+
+def server_main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="pip-vm-hostrun",
+        description="Serve one jail's requests to run commands on this host.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    serve = sub.add_parser("serve", help="listen on the jail's own socket, $XDG_RUNTIME_DIR/pip-vm-hostrun/NAME/")
+    serve.add_argument("name", help="the tool or jail name")
+    serve.add_argument("--approve-cmd", metavar="COMMAND",
+                       help="ask by running COMMAND with the exact command line as its argument "
+                            "(exit 0 = allow) instead of asking on this terminal")
+    serve.add_argument("--timeout", type=int, default=300, help="seconds a command may run (default 300)")
+    serve.add_argument("-q", "--quiet", action="store_true", help="do not print where it is serving")
+    where = sub.add_parser("policy", help="show where a jail's policy file is")
+    where.add_argument("name")
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "policy":
+            print(Server(args.name).policy_file)
+            return 0
+        approver = command_approver(args.approve_cmd) if args.approve_cmd else tty_approver
+        server = Server(args.name, approver=approver, timeout=args.timeout)
+        server.bind()
+        if not args.quiet:
+            print(f"hostrun: serving {server.socket_path}\n         policy {server.policy_file} "
+                  f"(commands matching nothing are asked about)", file=sys.stderr)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        return 0
+    except HostrunError as e:
+        print(f"pip-vm-hostrun: {e}", file=sys.stderr)
+        return 1

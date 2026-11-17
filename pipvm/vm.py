@@ -13,6 +13,7 @@ GUEST_USER = "pipvm"   # the unprivileged user the installed programs run as
 ADMIN_USER = "root"    # only used to prepare the image and to power off cleanly; the guest is the jail
 GUEST_X_DIRECTORY = "/tmp/.X11-unix"
 GUEST_X_SOCKET = f"{GUEST_X_DIRECTORY}/X0"   # display :0 in the guest
+GUEST_FORWARD_DIRECTORY = "/tmp/.pip-vm"      # where other host sockets (hostrun, ...) are forwarded to
 GUEST_HOME = f"/home/{GUEST_USER}"
 
 
@@ -132,25 +133,32 @@ class Machine:
                             f"--- qemu:\n{tail(self.qemu_log)}\n--- console:\n{tail(self.console_log)}")
             # stdin closed: ssh would otherwise read (and swallow) the input meant for the program.
             # The probe also makes the directory the forwarded X display socket will be put in.
-            probe = subprocess.run(self._ssh() + [f"{user}@127.0.0.1", f"mkdir -p {GUEST_X_DIRECTORY}"],
+            probe = subprocess.run(self._ssh() + [f"{user}@127.0.0.1",
+                                                  f"mkdir -p {GUEST_X_DIRECTORY} {GUEST_FORWARD_DIRECTORY}"],
                                    capture_output=True, stdin=subprocess.DEVNULL)
             if probe.returncode == 0:
                 return time.monotonic() - start
             time.sleep(0.2)
         raise Error(f"the VM did not accept ssh within {timeout}s.\n--- console:\n{tail(self.console_log)}")
 
-    def run_command(self, argv, user=GUEST_USER, tty=False, x_socket=None, env=None):
+    def run_command(self, argv, user=GUEST_USER, tty=False, x_socket=None, env=None, forwards=()):
         """The ssh command line that runs argv in the guest. No argv: a login shell.
 
         With x_socket, the host's unix socket of that path is forwarded into the guest as display :0,
-        so an X program in the guest reaches the X server on the other end of it. env adds
-        environment variables for the program."""
+        so an X program in the guest reaches the X server on the other end of it. forwards is a list
+        of (guest path, host path): each host unix socket appears in the guest at that path (the
+        directory must exist: GUEST_FORWARD_DIRECTORY does). env adds environment variables for the program."""
         variables = {}
-        forward = []
+        sockets = []
         if x_socket:
             variables["DISPLAY"] = ":0"
-            forward = ["-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
-                       "-R", f"{GUEST_X_SOCKET}:{x_socket}"]
+            sockets.append((GUEST_X_SOCKET, str(x_socket)))
+        sockets += [(guest, str(host)) for guest, host in forwards]
+        forward = []
+        if sockets:
+            forward = ["-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes"]
+            for guest, host in sockets:
+                forward += ["-R", f"{guest}:{host}"]
         variables.update(env or {})
         assignments = "".join(f"{name}={shlex.quote(value)} " for name, value in variables.items())
         if argv:
@@ -159,14 +167,14 @@ class Machine:
             remote = assignments + "exec sh -l"
         return self._ssh() + forward + (["-tt"] if tty else ["-T"]) + [f"{user}@127.0.0.1", remote]
 
-    def popen(self, argv, user=GUEST_USER, tty=False, x_socket=None, env=None):
+    def popen(self, argv, user=GUEST_USER, tty=False, x_socket=None, env=None, forwards=()):
         """Start the command in the guest without waiting for it."""
-        return subprocess.Popen(self.run_command(argv, user, tty, x_socket, env))
+        return subprocess.Popen(self.run_command(argv, user, tty, x_socket, env, forwards))
 
-    def run(self, argv, user=GUEST_USER, tty=False, env=None):
+    def run(self, argv, user=GUEST_USER, tty=False, env=None, forwards=()):
         """Run a command in the guest and return its exit status. Standard input, output and error
         are the caller's own, so output arrives as the program writes it, stdout and stderr apart."""
-        return subprocess.call(self.run_command(argv, user, tty, env=env))
+        return subprocess.call(self.run_command(argv, user, tty, env=env, forwards=forwards))
 
     def output(self, argv, user=GUEST_USER):
         """Run a command in the guest and return what it printed."""

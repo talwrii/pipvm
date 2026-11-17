@@ -1,0 +1,248 @@
+"""The host side: listen on one jail's socket, decide each request, run what is allowed.
+
+The socket is the jail's identity: one server per jail, and its policy file is named for
+the jail. Nothing but the argv comes from the jail (no environment, no working directory):
+the command runs with the server's own environment, as you.
+"""
+import base64
+import json
+import os
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+from . import policy
+from .common import (CHUNK, MAX_REQUEST, SOCKET_NAME, HostrunError, check_argv, display,
+                     hostrun_dir, policy_path)
+
+MAX_OUTPUT = 64 << 20  # bytes of output per command, then it is killed
+
+
+def _isatty(fd):
+    return os.isatty(fd)
+
+
+def tty_approver(shown, argv):
+    """Ask on your terminal. Returns "once", "always" or "no"."""
+    with open("/dev/tty", "r+") as tty:
+        tty.write(f"\nhostrun: the jail asks to run on the host:\n    {shown}\n"
+                  f"[y]es once / [a]lways this exact command / [N]o: ")
+        tty.flush()
+        answer = tty.readline().strip().lower()
+    return {"y": "once", "yes": "once", "a": "always", "always": "always"}.get(answer, "no")
+
+
+def command_approver(command):
+    """Approve by running your own command with the shown argv as its one argument (exit 0 = yes)."""
+    base = shlex.split(command)
+
+    def approve(shown, argv):
+        return "once" if subprocess.run(base + [shown]).returncode == 0 else "no"
+    return approve
+
+
+class Server:
+    def __init__(self, name, *, approver=tty_approver, policy_file=None, timeout=300, directory=None):
+        self.name = name
+        self.directory = Path(directory) if directory else hostrun_dir(name)
+        self.policy_file = Path(policy_file) if policy_file else policy_path(name)
+        self.approver = approver
+        self.timeout = timeout
+        self.sock = None
+        self._ask_lock = threading.Lock()
+
+    @property
+    def socket_path(self):
+        return self.directory / SOCKET_NAME
+
+    def _rules(self):
+        try:
+            return policy.parse(self.policy_file.read_text())
+        except FileNotFoundError:
+            return []
+
+    def _remember(self, argv):
+        self.policy_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.policy_file, "a") as f:
+            f.write(policy.exact_rule(argv) + "\n")
+
+    def bind(self):
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        info = self.directory.stat()
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise HostrunError(f"{self.directory} must be yours and private (mode 0700)")
+        if self.socket_path.exists() or self.socket_path.is_symlink():
+            probe = socket.socket(socket.AF_UNIX)
+            try:
+                probe.connect(str(self.socket_path))
+            except OSError:           # nobody is listening: a stale file from a crash
+                self.socket_path.unlink()
+            else:
+                raise HostrunError(f"a server is already running for {self.name}")
+            finally:
+                probe.close()
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.socket_path))
+        self.socket_path.chmod(0o600)
+        self.sock.listen(8)
+
+    def serve_forever(self):
+        if self.sock is None:
+            self.bind()
+        listener = self.sock
+        try:
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:      # closed from another thread, or a Ctrl-C shutdown
+                    return
+                threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+        finally:
+            self.close()
+
+    def close(self):
+        if self.sock:
+            self.sock.close()
+            self.sock = None
+        try:
+            self.socket_path.unlink()
+        except OSError:
+            pass
+
+    def handle(self, conn):
+        send_lock = threading.Lock()
+        try:
+            with conn, conn.makefile("rwb") as f:
+                def send(frame):
+                    with send_lock:
+                        f.write(json.dumps(frame).encode() + b"\n")
+                        f.flush()
+                try:
+                    self._handle(f, send)
+                except OSError:      # the jail went away mid-request
+                    pass
+                except HostrunError as e:
+                    self._try(send, {"error": str(e)})
+                except Exception as e:  # never take the server down for one request
+                    self._try(send, {"error": f"server error: {type(e).__name__}"})
+        except OSError:              # ...and closing the connection failed too: nothing to do
+            pass
+
+    @staticmethod
+    def _try(send, frame):
+        try:
+            send(frame)
+        except OSError:
+            pass
+
+    def _handle(self, f, send):
+        line = f.readline(MAX_REQUEST + 1)
+        if len(line) > MAX_REQUEST or not line.endswith(b"\n"):
+            raise HostrunError("request too large or incomplete")
+        try:
+            request = json.loads(line)
+            argv = check_argv(request["argv"])
+            data = base64.b64decode(request["input"]) if request.get("input") is not None else None
+            tty = request.get("tty", [False, False, False])
+            if not (isinstance(tty, list) and len(tty) == 3 and all(isinstance(t, bool) for t in tty)):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise HostrunError("malformed request") from None
+
+        shown = display(argv)
+        action = policy.decide(self._rules(), argv)
+        if action == "ask":
+            with self._ask_lock:
+                try:
+                    answer = self.approver(shown, argv)
+                except OSError as e:
+                    raise HostrunError(f"could not ask for approval: {e}") from None
+            if answer == "always":
+                self._remember(argv)
+            action = "allow" if answer in ("once", "always") else "deny"
+        if action != "allow":
+            send({"denied": f"not allowed on the host: {shown}"})
+            return
+        self._execute(argv, data, send, tty)
+
+    def _stdio(self, tty, data):
+        """(stdin, stdout, stderr) for the command.
+
+        A stream the jailed caller has on a terminal is given OUR terminal, if we have one (the
+        server runs in the terminal you started the tool from): so `sudo` can prompt you, and a
+        full-screen program can draw. Anything else is piped back through the socket.
+        """
+        want = [bool(t) and _isatty(fd) for t, fd in zip(tty, (0, 1, 2))]
+        if data is not None:
+            want[0] = False
+        stdin = None if want[0] else (subprocess.PIPE if data is not None else subprocess.DEVNULL)
+        stdout = None if want[1] else subprocess.PIPE
+        stderr = None if want[2] else subprocess.PIPE
+        return stdin, stdout, stderr
+
+    def _execute(self, argv, data, send, tty=(False, False, False)):
+        # The policy has already judged `argv`, and it is run directly: no shell.
+        stdin, stdout, stderr = self._stdio(tty, data)
+        shared = None in (stdin, stdout, stderr)
+        try:
+            # With our terminal shared, the command stays in our session and process group, so it is
+            # in the foreground of that terminal (otherwise reading it would stop it).
+            proc = subprocess.Popen(argv, stdin=stdin, stdout=stdout, stderr=stderr,
+                                    start_new_session=not shared)
+        except OSError as e:
+            send({"error": f"cannot run {argv[0]!r}: {e.strerror}"})
+            return
+        total = [0]
+        killed = threading.Event()
+
+        def kill():
+            killed.set()
+            try:
+                if shared:
+                    proc.kill()
+                else:
+                    os.killpg(proc.pid, 9)
+            except OSError:
+                pass
+
+        timer = threading.Timer(self.timeout, kill)
+        timer.start()
+
+        def pump(stream, key):
+            while chunk := stream.read1(CHUNK):
+                total[0] += len(chunk)
+                if total[0] > MAX_OUTPUT:
+                    kill()
+                    return
+                try:
+                    send({key: base64.b64encode(chunk).decode()})
+                except OSError:
+                    kill()
+                    return
+
+        pumps = [threading.Thread(target=pump, args=(s, k))
+                 for s, k in ((proc.stdout, "out"), (proc.stderr, "err")) if s is not None]
+        for t in pumps:
+            t.start()
+        if data is not None:
+            try:
+                proc.stdin.write(data)
+                proc.stdin.close()
+            except OSError:
+                pass
+        for t in pumps:
+            t.join()
+        code = proc.wait()
+        timer.cancel()
+        for s in (proc.stdout, proc.stderr):
+            if s is not None:
+                s.close()
+        if killed.is_set():
+            send({"error": "the command was stopped (timeout, output limit or disconnect)"})
+        else:
+            send({"exit": code})

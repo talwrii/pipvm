@@ -1,0 +1,327 @@
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from pip_vm_hostrun import Denied, HostrunError, call, jailed, output, run
+from pip_vm_hostrun import policy
+from pip_vm_hostrun.common import check_argv, display
+from pip_vm_hostrun.server import Server
+
+
+class PolicyTests(unittest.TestCase):
+    def test_first_match_wins_and_default_is_ask(self):
+        rules = policy.parse("""
+            # comment
+            deny  sudo ...
+            allow podman ps ...
+            ask   iw phy * set netns *
+        """)
+        self.assertEqual(policy.decide(rules, ["sudo", "ls"]), "deny")
+        self.assertEqual(policy.decide(rules, ["podman", "ps", "-a"]), "allow")
+        self.assertEqual(policy.decide(rules, ["podman", "ps"]), "allow")
+        self.assertEqual(policy.decide(rules, ["podman", "rm"]), "ask")
+        self.assertEqual(policy.decide(rules, ["iw", "phy", "phy1", "set", "netns", "12"]), "ask")
+        self.assertEqual(policy.decide([], ["anything"]), "ask")
+
+    def test_globs_do_not_span_words_and_lengths_must_match(self):
+        rules = policy.parse("allow echo *")
+        self.assertEqual(policy.decide(rules, ["echo", "a"]), "allow")
+        self.assertEqual(policy.decide(rules, ["echo", "a", "b"]), "ask")   # no `...`
+        self.assertEqual(policy.decide(rules, ["echo"]), "ask")
+
+    def test_allow_everything_is_not_expressible_by_accident(self):
+        with self.assertRaises(HostrunError):
+            policy.parse("allow ...")
+        with self.assertRaises(HostrunError):
+            policy.parse("allow")
+        with self.assertRaises(HostrunError):
+            policy.parse("permit ls")
+
+    def test_exact_rule_matches_only_that_argv(self):
+        argv = ["echo", "a*b", "it's [x]"]
+        rules = policy.parse(policy.exact_rule(argv))
+        self.assertEqual(policy.decide(rules, argv), "allow")
+        self.assertEqual(policy.decide(rules, ["echo", "aXb", "it's [x]"]), "ask")
+
+
+class ValidationTests(unittest.TestCase):
+    def test_bad_argv_is_refused(self):
+        for bad in ([], "ls", [""], ["ls", 1], ["a\0b"], ["x"] * 1001, ["x" * 200000]):
+            with self.assertRaises(HostrunError):
+                check_argv(bad)
+
+    def test_display_spells_out_unprintable(self):
+        self.assertEqual(display(["echo", "a b"]), "echo 'a b'")
+        self.assertIn("\\n", display(["echo", "a\nb"]))
+
+
+class LocalTests(unittest.TestCase):
+    def test_not_jailed_just_runs_here(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HOSTRUN_SOCKET", None)
+            self.assertFalse(jailed())
+            self.assertEqual(output(["echo", "hi"]), "hi\n")
+            self.assertEqual(call(["sh", "-c", "exit 3"]), 3)
+
+
+class Roundtrip(unittest.TestCase):
+    """A real server on a real unix socket, with a scripted approver."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hr"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.asked = []
+        self.answer = "no"
+        self.server = Server("t", approver=self.approve, policy_file=self.tmp / "t.policy",
+                             directory=self.tmp / "d", timeout=5)
+        self.server.bind()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        env = patch.dict(os.environ, {"HOSTRUN_SOCKET": str(self.server.socket_path)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.server.close)
+
+    def approve(self, shown, argv):
+        self.asked.append(argv)
+        return self.answer
+
+    def policy(self, text):
+        (self.tmp / "t.policy").write_text(text)
+
+    def test_socket_and_dir_are_private(self):
+        self.assertEqual(stat.S_IMODE(self.server.socket_path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.server.directory.stat().st_mode), 0o700)
+
+    def test_allowed_command_runs_and_streams_output_and_exit(self):
+        self.policy("allow sh -c ...\n")
+        self.assertTrue(jailed())
+        done = run(["sh", "-c", "echo out; echo err >&2; exit 4"], capture_output=True, text=True)
+        self.assertEqual((done.stdout, done.stderr, done.returncode), ("out\n", "err\n", 4))
+        self.assertEqual(self.asked, [])   # allowed by policy: nobody was asked
+
+    def test_stdin_and_binary_output(self):
+        self.policy("allow cat\nallow printf ...\n")
+        self.assertEqual(run(["cat"], input="hello", capture_output=True, text=True).stdout, "hello")
+        done = run(["printf", r"\000\377"], capture_output=True)
+        self.assertEqual(done.stdout, b"\x00\xff")
+
+    def test_unmatched_is_asked_and_no_means_denied(self):
+        self.answer = "no"
+        with self.assertRaises(Denied):
+            run(["echo", "hi"], capture_output=True)
+        self.assertEqual(self.asked, [["echo", "hi"]])
+
+    def test_yes_once_runs_but_does_not_remember(self):
+        self.answer = "once"
+        self.assertEqual(output(["echo", "hi"]), "hi\n")
+        output(["echo", "hi"])
+        self.assertEqual(len(self.asked), 2)
+
+    def test_always_remembers_only_that_exact_command(self):
+        self.answer = "always"
+        output(["echo", "hi"])
+        self.answer = "no"
+        self.assertEqual(output(["echo", "hi"]), "hi\n")          # remembered: not asked again
+        with self.assertRaises(Denied):
+            output(["echo", "other"])                              # a different argv is
+        self.assertEqual(len(self.asked), 2)
+
+    def test_deny_rule_beats_everything_and_never_asks(self):
+        self.policy("deny rm ...\n")
+        self.answer = "once"
+        with self.assertRaises(Denied):
+            run(["rm", "-rf", "/nonexistent"])
+        self.assertEqual(self.asked, [])
+
+    def test_no_shell_so_metacharacters_are_just_text(self):
+        self.policy("allow echo ...\n")
+        self.assertEqual(output(["echo", "a; touch /tmp/should-not-exist-hostrun"]),
+                         "a; touch /tmp/should-not-exist-hostrun\n")
+        self.assertFalse(os.path.exists("/tmp/should-not-exist-hostrun"))
+
+    def test_only_the_argv_is_sent_never_environment_or_cwd(self):
+        import json
+        import socket
+        path = self.tmp / "fake.sock"
+        fake = socket.socket(socket.AF_UNIX)
+        fake.bind(str(path))
+        fake.listen(1)
+        got = []
+
+        def serve():
+            conn, _ = fake.accept()
+            with conn, conn.makefile("rwb") as f:
+                got.append(json.loads(f.readline()))
+                f.write(b'{"exit": 0}\n')
+                f.flush()
+        thread = threading.Thread(target=serve)
+        thread.start()
+        with patch.dict(os.environ, {"HOSTRUN_SOCKET": str(path), "SECRET_FROM_JAIL": "x"}):
+            run(["echo", "hi"], capture_output=True)
+        thread.join()
+        fake.close()
+        self.assertEqual(got, [{"v": 1, "argv": ["echo", "hi"], "tty": [False, False, False]}])
+
+    def test_server_does_not_pass_a_jail_chosen_environment_to_popen(self):
+        self.policy("allow true\n")
+        real = subprocess.Popen
+        seen = {}
+
+        def spy(argv, **kw):
+            seen.update(kw)
+            return real(argv, **kw)
+        with patch("pip_vm_hostrun.server.subprocess.Popen", spy):
+            call(["true"])
+        self.assertNotIn("env", seen)
+        self.assertNotIn("cwd", seen)
+
+    def test_missing_command_is_an_error_not_a_crash(self):
+        self.policy("allow no-such-command-hostrun ...\nallow true\n")
+        with self.assertRaises(HostrunError):
+            run(["no-such-command-hostrun"])
+        self.assertEqual(call(["true"]), 0)
+
+    def test_malformed_request_gets_an_error_and_server_survives(self):
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(str(self.server.socket_path))
+        s.sendall(b"not json\n")
+        self.assertIn(b"error", s.recv(1000))
+        s.close()
+        self.policy("allow true\n")
+        self.assertEqual(call(["true"]), 0)
+
+    def test_timeout_kills_the_command(self):
+        self.policy("allow sleep ...\n")
+        self.server.timeout = 0.3
+        with self.assertRaises(HostrunError):
+            run(["sleep", "5"])
+
+    def test_one_server_per_jail(self):
+        other = Server("t", directory=self.server.directory)
+        with self.assertRaises(HostrunError):
+            other.bind()
+
+    def test_stale_socket_is_replaced(self):
+        self.server.close()
+        d = self.tmp / "d2"
+        d.mkdir(mode=0o700)
+        (d / "hostrun.sock").write_text("stale")
+        s = Server("t2", directory=d)
+        s.bind()
+        self.addCleanup(s.close)
+        self.assertTrue(stat.S_ISSOCK((d / "hostrun.sock").stat().st_mode))
+
+    def test_group_accessible_directory_is_refused(self):
+        d = self.tmp / "open"
+        d.mkdir()
+        d.chmod(0o755)
+        with self.assertRaises(HostrunError):
+            Server("t3", directory=d).bind()
+
+
+class TerminalSharing(Roundtrip):
+    """A stream the jailed caller has on a terminal gets the server's terminal; others are piped."""
+
+    def spy(self, server_isatty):
+        real = subprocess.Popen
+        seen = {}
+
+        def popen(argv, **kw):
+            seen.update(kw)
+            return real(argv, **kw)
+        return seen, patch("pip_vm_hostrun.server.subprocess.Popen", popen), \
+            patch("pip_vm_hostrun.server._isatty", lambda fd: server_isatty)
+
+    def request(self, tty, **kw):
+        import pip_vm_hostrun.client as client
+        with patch.object(client.os, "isatty", lambda fd: tty[fd]):
+            return run(["true"], **kw)
+
+    def test_terminals_on_both_sides_are_shared(self):
+        self.policy("allow true\n")
+        seen, popen, isatty = self.spy(True)
+        with popen, isatty:
+            self.assertEqual(self.request([True, True, True]).returncode, 0)
+        self.assertEqual((seen["stdin"], seen["stdout"], seen["stderr"]), (None, None, None))
+        self.assertFalse(seen["start_new_session"])   # stays in our foreground process group
+
+    def test_not_a_terminal_in_the_jail_means_piped(self):
+        self.policy("allow true\n")
+        seen, popen, isatty = self.spy(True)
+        with popen, isatty:
+            self.request([False, False, False])
+        self.assertEqual(seen["stdout"], subprocess.PIPE)
+        self.assertEqual(seen["stdin"], subprocess.DEVNULL)
+        self.assertTrue(seen["start_new_session"])
+
+    def test_no_terminal_on_the_host_means_piped(self):
+        self.policy("allow true\n")
+        seen, popen, isatty = self.spy(False)
+        with popen, isatty:
+            self.request([True, True, True])
+        self.assertEqual(seen["stdout"], subprocess.PIPE)
+
+    def test_capturing_never_shares_the_terminal(self):
+        self.policy("allow true\n")
+        seen, popen, isatty = self.spy(True)
+        with popen, isatty:
+            self.request([True, True, True], capture_output=True)
+        self.assertEqual((seen["stdout"], seen["stderr"]), (subprocess.PIPE, subprocess.PIPE))
+
+    def test_input_is_never_a_terminal(self):
+        self.policy("allow cat\n")
+        seen, popen, isatty = self.spy(True)
+        import pip_vm_hostrun.client as client
+        with popen, isatty, patch.object(client.os, "isatty", lambda fd: True):
+            self.assertEqual(run(["cat"], input="x", capture_output=True, text=True).stdout, "x")
+        self.assertEqual(seen["stdin"], subprocess.PIPE)
+
+    def test_bad_tty_field_is_refused(self):
+        import socket
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(str(self.server.socket_path))
+        s.sendall(b'{"argv": ["true"], "tty": "yes"}\n')
+        self.assertIn(b"malformed", s.recv(1000))
+        s.close()
+
+    def test_real_pty_output_goes_to_the_terminal_not_the_socket(self):
+        import pty
+        self.policy("allow echo ...\n")
+        master, slave = pty.openpty()
+        real = subprocess.Popen
+        # the server (this process) has its stdout on the pty for the duration
+        saved = os.dup(1)
+        os.dup2(slave, 1)
+        try:
+            with patch("pip_vm_hostrun.server._isatty", lambda fd: fd == 1):
+                import pip_vm_hostrun.client as client
+                with patch.object(client.os, "isatty", lambda fd: fd == 1):
+                    done = run(["echo", "to-the-terminal"])
+        finally:
+            os.dup2(saved, 1)
+            os.close(saved)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn(b"to-the-terminal", os.read(master, 1000))
+        os.close(master)
+        os.close(slave)
+
+
+class JailedWithoutServer(unittest.TestCase):
+    def test_jailed_but_no_server_is_an_error_not_a_local_run(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with patch.dict(os.environ, {"HOSTRUN_SOCKET": d + "/hostrun.sock"}):
+            with self.assertRaises(HostrunError):
+                run(["echo", "would have run in the jail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

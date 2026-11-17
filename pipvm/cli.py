@@ -1,17 +1,20 @@
 """pip-vm: install Python programs with pipx inside a virtual machine, and run them there."""
 import argparse
+import contextlib
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from . import apps, hostterm, image, projects
 from .util import Error, log
-from .vm import GUEST_HOME, GUEST_USER, Machine, Share
+from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, Machine, Share
 from .xephyr_run import cli as xephyr
 from .xephyr_run import lazy
 
@@ -22,6 +25,7 @@ SETTINGS = {
     "vm-emulator": "run the program in a terminal window (an xterm, shown in the Xephyr window) (default: off)",
     "host-emulator": "run the program in a window of a shared LXTerminal on your side, the VM running only the program (default: off)",
     "net": "let the program use the network on every run, without --net (default: off)",
+    "hostrun": "let the program ask the host to run commands you allow, through pip-vm-hostrun (default: off)",
 }
 VALUES = {"on": True, "off": False, "default": None}
 
@@ -73,6 +77,10 @@ def install(args):
     if args.allow_net:
         app.set_setting("net", True)
         log(f"{name} may use the network (change it with: pip-vm set {name} net off)")
+    if args.hostrun:
+        app.set_setting("hostrun", True)
+        log(f"{name} may ask the host to run commands your policy allows "
+            f"(change it with: pip-vm set {name} hostrun off)")
     if args.host_emulator:
         app.set_setting("host-emulator", True)
         log(f"{name} will run in a window of a shared LXTerminal on your side "
@@ -109,6 +117,55 @@ def feature_wanted(setting, flag, app, minimum, what):
                         f"reinstall it: {reinstall_hint(app)}")
         return False
     return wanted
+
+
+HOSTRUN_GUEST_SOCKET = f"{GUEST_FORWARD_DIRECTORY}/hostrun.sock"   # where the program finds it
+
+
+def hostrun_wanted(flag, app):
+    """Whether this run gets a pip-vm-hostrun socket: --hostrun / --no-hostrun, then the app's saved
+    setting, then the default: no."""
+    return flag if flag is not None else bool(app.setting("hostrun", False))
+
+
+def hostrun_socket(name):
+    """Where `pip-vm-hostrun serve NAME` listens on the host."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(runtime) / "pip-vm-hostrun" / name / "hostrun.sock"
+
+
+@contextlib.contextmanager
+def hostrun_server(name):
+    """Run `pip-vm-hostrun serve NAME` for the length of one run and yield its socket.
+
+    It shares your terminal on purpose: its approval questions appear here. The socket is forwarded
+    into the VM over ssh, so the program asks through it, and the policy (kept on the host, in
+    ~/.config/pip-vm/hostrun/NAME.policy) decides what runs.
+    """
+    binary = shutil.which("pip-vm-hostrun")
+    if not binary:
+        raise Error("this app uses hostrun, which needs `pip-vm-hostrun` on the host: "
+                    "pipx install <pipvm checkout>/hostrun")
+    socket_path = hostrun_socket(name)
+    proc = subprocess.Popen([binary, "serve", "--quiet", name])
+    try:
+        for _ in range(100):
+            if socket_path.exists():
+                break
+            if proc.poll() is not None:
+                raise Error(f"pip-vm-hostrun serve {name} exited (status {proc.returncode})")
+            time.sleep(0.05)
+        else:
+            raise Error(f"pip-vm-hostrun serve {name} did not start listening on {socket_path}")
+        yield socket_path
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def net_wanted(flag, app):
@@ -175,7 +232,7 @@ def config_share(flag, app):
     return Share(host, "config", f"{GUEST_HOME}/.config/{app.name}")
 
 
-def run_with_display(machine, argv, title, tty=False):
+def run_with_display(machine, argv, title, tty=False, forwards=(), env=None):
     """Run the command with an X display forwarded into the VM from a Xephyr that is started only when
     the program first connects to X. A program that never uses X never causes a window."""
     display = lazy.LazyXephyr(lazy.free_display(), "640x400", f"pipvm-{title}")
@@ -183,7 +240,7 @@ def run_with_display(machine, argv, title, tty=False):
     display.open()
     process = None
     try:
-        process = machine.popen(argv, tty=tty, x_socket=str(display.path))
+        process = machine.popen(argv, tty=tty, x_socket=str(display.path), env=env, forwards=forwards)
         return xephyr.follow(process, display)
     finally:
         if process and process.poll() is None:
@@ -213,22 +270,27 @@ def run(args):
     if vm_emulator and args.xephyr is False:
         raise Error(f"{app.name} runs in a terminal window, which is shown through Xephyr, "
                     f"so it cannot be run with --no-xephyr")
-    with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs:
+    with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
+        forwards, env = [], {}
+        if hostrun_wanted(args.hostrun, app):   # the host's hostrun socket, forwarded into the VM
+            forwards = [(HOSTRUN_GUEST_SOCKET, str(stack.enter_context(hostrun_server(app.name))))]
+            env = {"HOSTRUN_SOCKET": HOSTRUN_GUEST_SOCKET}
         with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
                      cpus=args.cpus, shares=[config] if config else []) as machine:
             machine.wait_ready()
             machine.mount_shares()
             if args.in_terminal:      # already in a window on the host: the program gets its terminal
                 if xephyr_wanted(args.xephyr, app):
-                    return run_with_display(machine, argv, app.name, tty=True)
-                return machine.run(argv, user=GUEST_USER, tty=True)
+                    return run_with_display(machine, argv, app.name, tty=True, forwards=forwards, env=env)
+                return machine.run(argv, user=GUEST_USER, tty=True, env=env, forwards=forwards)
             if vm_emulator:
                 if not sys.stdin.isatty():
                     log("this app runs in a terminal window, so standard input is not passed to it")
-                return run_with_display(machine, vm_emulator_command(argv, app.name), app.name)
+                return run_with_display(machine, vm_emulator_command(argv, app.name), app.name,
+                                        forwards=forwards, env=env)
             if xephyr_wanted(args.xephyr, app):
-                return run_with_display(machine, argv, app.name, tty=args.shell)
-            return machine.run(argv, user=GUEST_USER, tty=args.shell)
+                return run_with_display(machine, argv, app.name, tty=args.shell, forwards=forwards, env=env)
+            return machine.run(argv, user=GUEST_USER, tty=args.shell, env=env, forwards=forwards)
 
 
 def parse_share(text):
@@ -351,6 +413,9 @@ def parser():
     installer.add_argument("--allow-net", action="store_true",
                            help="Let the app use the network every time it runs (the install itself always has it). "
                                 "Remembered. Change it later with `pip-vm set NAME net on|off`")
+    installer.add_argument("--hostrun", action="store_true",
+                           help="Let the app ask the host to run commands your policy allows (needs pip-vm-hostrun "
+                                "on the host). Remembered. Change it later with `pip-vm set NAME hostrun on|off`")
     installer.add_argument("--host-emulator", action="store_true",
                            help="Run this app in a window of a shared LXTerminal on your side (the VM runs only the "
                                 "program, over ssh). Remembered. Change it later with `pip-vm set NAME host-emulator on|off`")
@@ -364,6 +429,10 @@ def parser():
     runner.add_argument("--net", action=argparse.BooleanOptionalAction, default=None,
                         help="Give the program internet access, or not. Without this, the app's saved setting is "
                              "used (see `pip-vm set`, `install --allow-net`), and then the default: none")
+    runner.add_argument("--hostrun", action=argparse.BooleanOptionalAction, default=None,
+                        help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
+                             "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "
+                             "setting is used (see `pip-vm set`), and then the default: off")
     runner.add_argument("--exe", help="The program to run (default: the app's name)")
     runner.add_argument("--shell", action="store_true", help="Open a shell in the VM instead")
     runner.add_argument("--host-emulator", action=argparse.BooleanOptionalAction, default=None,
