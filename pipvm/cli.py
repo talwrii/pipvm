@@ -12,7 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import apps, hostterm, image, projects
+from . import apps, dbus, hostterm, image, projects
 from .util import Error, log
 from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, Machine, Share
 from .xephyr_run import cli as xephyr
@@ -250,6 +250,7 @@ def run_with_display(machine, argv, title, tty=False, forwards=(), env=None):
 
 def run(args):
     app = apps.get(args.name)
+    dbus_names = dbus.validate_names(args.dbus)   # before anything is started
     command = args.args[1:] if args.args[:1] == ["--"] else args.args
     argv = [args.exe or app.name, *command] if not args.shell else []
     choice = emulator_choice(args, app)
@@ -273,8 +274,11 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
         forwards, env = [], {}
         if hostrun_wanted(args.hostrun, app):   # the host's hostrun socket, forwarded into the VM
-            forwards = [(HOSTRUN_GUEST_SOCKET, str(stack.enter_context(hostrun_server(app.name))))]
-            env = {"HOSTRUN_SOCKET": HOSTRUN_GUEST_SOCKET}
+            forwards.append((HOSTRUN_GUEST_SOCKET, str(stack.enter_context(hostrun_server(app.name)))))
+            env["HOSTRUN_SOCKET"] = HOSTRUN_GUEST_SOCKET
+        if dbus_names:   # a filtered proxy of the host's session bus: only these services
+            forwards.append((dbus.GUEST_SOCKET, str(stack.enter_context(dbus.dbus_proxy(dbus_names)))))
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus.GUEST_SOCKET}"
         with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
                      cpus=args.cpus, shares=[config] if config else []) as machine:
             machine.wait_ready()
@@ -433,6 +437,9 @@ def parser():
                         help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
                              "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "
                              "setting is used (see `pip-vm set`), and then the default: off")
+    runner.add_argument("--dbus", metavar="SERVICE", action="append", default=[],
+                        help="This run only: let the program call this host session D-Bus service, through a "
+                             "filtering proxy (repeat for more services; needs xdg-dbus-proxy)")
     runner.add_argument("--exe", help="The program to run (default: the app's name)")
     runner.add_argument("--shell", action="store_true", help="Open a shell in the VM instead")
     runner.add_argument("--host-emulator", action=argparse.BooleanOptionalAction, default=None,

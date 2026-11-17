@@ -382,6 +382,73 @@ class HostrunSetting(XephyrSetting):
         self.assertIn("pip-vm-hostrun", str(caught.exception))
 
 
+class DbusNames(unittest.TestCase):
+    def test_well_known_names_pass_and_duplicates_go(self):
+        from pipvm import dbus
+        self.assertEqual(dbus.validate_names(["org.a.B", "org.a.B", "net.c.D"]), ["org.a.B", "net.c.D"])
+
+    def test_wildcards_unique_names_and_bare_words_are_refused(self):
+        from pipvm import dbus
+        for bad in ("org.a.*", ":1.42", "nodots", "org..a", ""):
+            with self.assertRaises(Error, msg=bad):
+                dbus.validate_names([bad])
+
+    def test_a_missing_proxy_binary_is_explained(self):
+        from pipvm import dbus
+        with patch("shutil.which", return_value=None), self.assertRaises(Error) as caught:
+            with dbus.dbus_proxy(["org.a.B"]):
+                pass
+        self.assertIn("xdg-dbus-proxy", str(caught.exception))
+
+    @unittest.skipUnless(shutil.which("xdg-dbus-proxy"), "xdg-dbus-proxy is not installed")
+    def test_the_proxy_starts_and_is_cleaned_up(self):
+        from pipvm import dbus
+        runtime = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, runtime, True)
+        bus = runtime / "real-bus"
+        bus.touch()
+        with patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}",
+                                     "XDG_RUNTIME_DIR": str(runtime)}):
+            with dbus.dbus_proxy(["org.freedesktop.Notifications"]) as socket:
+                self.assertTrue(Path(socket).exists())
+                self.assertEqual(Path(socket).parent.parent, runtime)
+            self.assertFalse(Path(socket).exists())
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class DbusRun(XephyrSetting):
+    def run_plain(self, *options):
+        import contextlib
+
+        @contextlib.contextmanager
+        def proxy(names):
+            self.names = names
+            yield "/run/user/1/pip-vm-dbus-x/bus"
+
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, patch("pipvm.dbus.dbus_proxy", proxy):
+            plain = machine.return_value.__enter__.return_value.run
+            plain.return_value = 0
+            cli.run(cli.parser().parse_args(["run", "--no-xephyr", *options, "tool"]))
+        return plain.call_args
+
+    def test_no_bus_without_the_flag(self):
+        call = self.run_plain()
+        self.assertEqual(call.kwargs["forwards"], [])
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", call.kwargs["env"])
+
+    def test_the_services_are_filtered_forwarded_and_named(self):
+        call = self.run_plain("--dbus", "org.a.B", "--dbus", "org.c.D")
+        self.assertEqual(self.names, ["org.a.B", "org.c.D"])
+        self.assertEqual(call.kwargs["forwards"], [("/tmp/.pip-vm/session-bus.sock", "/run/user/1/pip-vm-dbus-x/bus")])
+        self.assertEqual(call.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/tmp/.pip-vm/session-bus.sock")
+
+    def test_a_bad_name_stops_the_run_before_any_machine_starts(self):
+        with patch("pipvm.cli.Machine") as machine, self.assertRaises(Error):
+            cli.run(cli.parser().parse_args(["run", "--dbus", "org.a.*", "tool"]))
+        machine.assert_not_called()
+
+
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
 class ConfigDirectory(XephyrSetting):
     """~/.config/<app> from the host, shared with the program read-write. Reuses the setup of XephyrSetting."""
