@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 
 from . import apps, dbus, hostterm, image, projects
-from .util import Error, log
-from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, Machine, Share
+from .util import Error, debug, log, set_debug
+from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, TRANSPORTS, Machine, Share
 from .xephyr_run import cli as xephyr
 from .xephyr_run import lazy
 
@@ -26,8 +26,12 @@ SETTINGS = {
     "host-emulator": "run the program in a window of a shared LXTerminal on your side, the VM running only the program (default: off)",
     "net": "let the program use the network on every run, without --net (default: off)",
     "hostrun": "let the program ask the host to run commands you allow, through pip-vm-hostrun (default: off)",
+    "transport": "how pip-vm reaches the VM: net (ssh through a port on 127.0.0.1 forwarded to the guest) or "
+                 "serial (ssh over a serial port that is a socket file; no port, and the guest needs no network "
+                 "to be reached) (default: net)",
 }
 VALUES = {"on": True, "off": False, "default": None}
+TRANSPORT_VALUES = {**{name: name for name in TRANSPORTS}, "default": None}
 
 
 SOURCE_MOUNT = "/mnt/pipvm-src"   # where a local project directory is shared into the VM, read-only
@@ -174,6 +178,20 @@ def net_wanted(flag, app):
     return flag if flag is not None else bool(app.setting("net", False))
 
 
+def transport_wanted(flag, app):
+    """'net' or 'serial': this run's --transport, then the app's saved setting, then net. An app made on an image
+    too old for the serial transport uses net, unless serial was asked for outright."""
+    wanted = flag or app.setting("transport", "net")
+    if wanted == "serial" and not supports(app, image.SERIAL_REVISION):
+        if flag:
+            raise Error(f"{app.name} was installed on an older image that cannot be reached over serial; "
+                        f"reinstall it: {reinstall_hint(app)}")
+        log(f"{app.name} is set to the serial transport but was installed on an older image, so it uses the "
+            f"network one. To update it: {reinstall_hint(app)}")
+        return "net"
+    return wanted
+
+
 def xephyr_wanted(flag, app):
     return feature_wanted("xephyr", flag, app, image.DISPLAY_REVISION, "show windows")
 
@@ -238,10 +256,13 @@ def run_with_display(machine, argv, title, tty=False, forwards=(), env=None):
     display = lazy.LazyXephyr(lazy.free_display(), "640x400", f"pipvm-{title}")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so a kill still cleans up
     display.open()
+    debug("xephyr: display socket open (Xephyr itself starts when the program first connects)")
     process = None
     try:
         process = machine.popen(argv, tty=tty, x_socket=str(display.path), env=env, forwards=forwards)
-        return xephyr.follow(process, display)
+        status = xephyr.follow(process, display)
+        debug(f"the program exited with status {status}")
+        return status
     finally:
         if process and process.poll() is None:
             process.terminate()
@@ -249,6 +270,7 @@ def run_with_display(machine, argv, title, tty=False, forwards=(), env=None):
 
 
 def run(args):
+    debug(f"run {args.name}: starting")
     app = apps.get(args.name)
     dbus_names = dbus.validate_names(args.dbus)   # before anything is started
     command = args.args[1:] if args.args[:1] == ["--"] else args.args
@@ -271,6 +293,7 @@ def run(args):
     if vm_emulator and args.xephyr is False:
         raise Error(f"{app.name} runs in a terminal window, which is shown through Xephyr, "
                     f"so it cannot be run with --no-xephyr")
+    debug(f"run {args.name}: ready to start the VM")
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
         forwards, env = [], {}
         if hostrun_wanted(args.hostrun, app):   # the host's hostrun socket, forwarded into the VM
@@ -280,7 +303,8 @@ def run(args):
             forwards.append((dbus.GUEST_SOCKET, str(stack.enter_context(dbus.dbus_proxy(dbus_names)))))
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus.GUEST_SOCKET}"
         with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
-                     cpus=args.cpus, shares=[config] if config else []) as machine:
+                     cpus=args.cpus, shares=[config] if config else [],
+                     transport=transport_wanted(args.transport, app)) as machine:
             machine.wait_ready()
             machine.mount_shares()
             if args.in_terminal:      # already in a window on the host: the program gets its terminal
@@ -381,9 +405,10 @@ def set_setting(args):
     app = apps.get(args.name)
     if args.setting not in SETTINGS:
         raise Error(f"unknown setting {args.setting!r}; the settings are: " + ", ".join(SETTINGS))
-    if args.value not in VALUES:
-        raise Error(f"{args.setting} can be: " + ", ".join(VALUES))
-    app.set_setting(args.setting, VALUES[args.value])
+    values = TRANSPORT_VALUES if args.setting == "transport" else VALUES
+    if args.value not in values:
+        raise Error(f"{args.setting} can be: " + ", ".join(values))
+    app.set_setting(args.setting, values[args.value])
     log(f"{app.name}: {args.setting} is now {args.value}")
     return 0
 
@@ -404,6 +429,10 @@ def uninstall(args):
 
 def parser():
     p = argparse.ArgumentParser(description="Install Python programs in a virtual machine, and run them there.")
+    p.add_argument("--debug", action="store_true",
+                   help="Print what pip-vm is doing, with the seconds since it started (and the guest's "
+                        "console as it boots), to see what is slow. PIPVM_DEBUG=1 does the same, which "
+                        "also works for the commands pip-vm installs")
     sub = p.add_subparsers(dest="action", required=True)
 
     def sizes(command):
@@ -433,6 +462,11 @@ def parser():
     runner.add_argument("--net", action=argparse.BooleanOptionalAction, default=None,
                         help="Give the program internet access, or not. Without this, the app's saved setting is "
                              "used (see `pip-vm set`, `install --allow-net`), and then the default: none")
+    runner.add_argument("--transport", choices=TRANSPORTS, default=None,
+                        help="How to reach the VM: net (ssh through a port on 127.0.0.1) or serial (ssh over a "
+                             "serial port that is a socket file in a private directory: no port, and with no "
+                             "network the guest has no network card). Without this, the app's saved setting is used "
+                             "(see `pip-vm set`), and then the default: net")
     runner.add_argument("--hostrun", action=argparse.BooleanOptionalAction, default=None,
                         help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
                              "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "
@@ -488,7 +522,8 @@ def parser():
                             description="Settings: " + "; ".join(f"{key}: {text}" for key, text in SETTINGS.items()))
     setter.add_argument("name")
     setter.add_argument("setting", choices=sorted(SETTINGS))
-    setter.add_argument("value", choices=sorted(VALUES), help="on, off, or default (forget the saved value)")
+    setter.add_argument("value", choices=sorted({*VALUES, *TRANSPORT_VALUES}),
+                        help="on, off or default (forget the saved value); for transport: net, serial or default")
     remover = sub.add_parser("uninstall", help="Delete an app and its disk")
     remover.add_argument("name")
     return p
@@ -496,6 +531,8 @@ def parser():
 
 def main():
     args = parser().parse_args()
+    if args.debug:
+        set_debug(True)
     try:
         return {"install": install, "run": run, "exec": exec_run, "list": list_apps, "set": set_setting,
                 "uninstall": uninstall}[args.action](args)

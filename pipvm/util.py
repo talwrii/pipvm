@@ -1,6 +1,7 @@
 """Small helpers shared by the other modules."""
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -22,6 +23,25 @@ def data_dir():
 
 def log(message):
     print(f"pip-vm: {message}", file=sys.stderr, flush=True)
+
+
+_START = time.monotonic()
+_debug = bool(os.environ.get("PIPVM_DEBUG"))
+
+
+def set_debug(on=True):
+    global _debug
+    _debug = on
+
+
+def debugging():
+    return _debug
+
+
+def debug(message):
+    """With --debug (or PIPVM_DEBUG=1): a line with the seconds since pip-vm started."""
+    if _debug:
+        print(f"pip-vm [{time.monotonic() - _START:7.3f}s] {message}", file=sys.stderr, flush=True)
 
 
 def tail(path, lines=25):

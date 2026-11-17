@@ -3,12 +3,15 @@ import os
 import shlex
 import socket
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
 
-from .util import Error, log, tail
+from .util import Error, debug, debugging, log, tail
 
+TRANSPORTS = ("net", "serial")   # how the host reaches the guest: ssh over a forwarded port, or over a serial port
 GUEST_USER = "pipvm"   # the unprivileged user the installed programs run as
 ADMIN_USER = "root"    # only used to prepare the image and to power off cleanly; the guest is the jail
 GUEST_X_DIRECTORY = "/tmp/.X11-unix"
@@ -39,7 +42,11 @@ class Machine:
     `snapshot` throws away everything the guest writes to its disk when it stops.
     """
 
-    def __init__(self, disk, logs, *, key, net=False, snapshot=False, seed=None, memory="1G", cpus=2, shares=()):
+    def __init__(self, disk, logs, *, key, net=False, snapshot=False, seed=None, memory="1G", cpus=2, shares=(),
+                 transport="net"):
+        if transport not in TRANSPORTS:
+            raise Error(f"unknown transport {transport!r}: use one of {', '.join(TRANSPORTS)}")
+        self.transport = transport
         self.shares = list(shares)
         self.disk = Path(disk)
         self.logs = Path(logs)  # a directory for the console and qemu logs
@@ -49,7 +56,12 @@ class Machine:
         self.seed = seed
         self.memory = memory
         self.cpus = cpus
-        self.port = _free_port()
+        # net: ssh reaches the guest through a port on 127.0.0.1 that QEMU forwards to the guest's port 22.
+        # serial: ssh runs over a virtio-serial port that QEMU attaches to a unix socket file in the logs
+        # directory (private to you), so there is no port and the guest needs no network to be reached.
+        self.serial = transport == "serial"
+        self.port = None if self.serial else _free_port()
+        self.control = self.logs / "control.sock"
         self.proc = None
 
     @property
@@ -63,7 +75,7 @@ class Machine:
     def command(self):
         # The guest's network goes to QEMU's own user-mode networking, which needs no root.
         # restrict=on cuts it off from everything except the ssh forward below.
-        netdev = f"user,id=n0,hostfwd=tcp:127.0.0.1:{self.port}-:22"
+        netdev = "user,id=n0" + ("" if self.serial else f",hostfwd=tcp:127.0.0.1:{self.port}-:22")
         if not self.net:
             netdev += ",restrict=on"
         cmd = [
@@ -75,8 +87,13 @@ class Machine:
             "-device", "virtio-rng-pci",
             "-drive", f"file={self.disk},if=none,id=hd0,format=qcow2",
             "-device", "virtio-blk-pci,drive=hd0,bootindex=0",
-            "-netdev", netdev, "-device", "virtio-net-pci,netdev=n0",
         ]
+        if self.serial:
+            cmd += ["-chardev", f"socket,id=ctl,path={self.control},server=on,wait=off",
+                    "-device", "virtio-serial-pci",
+                    "-device", "virtserialport,chardev=ctl,name=pipvm.control"]
+        if not (self.serial and not self.net):   # a serial machine without the network has no network card
+            cmd += ["-netdev", netdev, "-device", "virtio-net-pci,netdev=n0"]
         if self.snapshot:
             cmd.append("-snapshot")
         if self.seed:
@@ -92,6 +109,7 @@ class Machine:
         """Mount the shared host directories in the guest. Done as root, once ssh is up."""
         if not self.shares:
             return
+        debug(f"mounting {len(self.shares)} share(s) in the guest")
         steps = ["modprobe 9p 9pnet_virtio 2>/dev/null || true"]
         for share in self.shares:
             options = "trans=virtio,version=9p2000.L,msize=262144" + (",ro" if share.readonly else "")
@@ -100,10 +118,11 @@ class Machine:
             parent = shlex.quote(os.path.dirname(share.mountpoint))
             steps.append(f"mkdir -p {where} && chown {GUEST_USER}:{GUEST_USER} {parent} "
                          f"&& mount -t 9p -o {options} {share.tag} {where}")
-        result = subprocess.run(self._ssh() + [f"{ADMIN_USER}@127.0.0.1", "; ".join(steps)],
+        result = subprocess.run(self._ssh() + [f"{ADMIN_USER}@{self.host}", "; ".join(steps)],
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if result.returncode != 0:
             raise Error("could not mount the shared directories in the VM: " + result.stderr.strip())
+        debug("shares mounted")
 
     def start(self):
         if not os.access("/dev/kvm", os.W_OK):
@@ -111,33 +130,94 @@ class Machine:
                         "Check that your user may use KVM (the kvm group, or an ACL).")
         self.logs.mkdir(parents=True, exist_ok=True)
         self.console_log.write_text("")
+        debug(f"qemu: starting ({self.memory}, {self.cpus} cpus, net {'on' if self.net else 'off'}, {self.transport} transport, "
+              f"{'snapshot' if self.snapshot else 'writes to the disk'}, {len(self.shares)} share(s))")
         with open(self.qemu_log, "wb") as err:
             self.proc = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
                                          stdout=subprocess.DEVNULL, stderr=err)
+        debug(f"qemu: process started (pid {self.proc.pid}), ssh will be "
+              + (f"over the serial socket {self.control}" if self.serial else f"on port {self.port}"))
+        if debugging():
+            threading.Thread(target=self._tail_console, daemon=True).start()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
+    @property
+    def host(self):
+        """What follows user@ on the ssh command line. With the serial transport it is only a name: the
+        ProxyCommand ignores it."""
+        return "guest" if self.serial else "127.0.0.1"
+
     def _ssh(self):
-        return ["ssh", "-i", str(self.key), "-p", str(self.port),
+        if self.serial:
+            proxy = shlex.join([sys.executable, str(Path(__file__).with_name("serialproxy.py")), str(self.control)])
+            where = ["-o", f"ProxyCommand={proxy}"]
+        else:
+            where = ["-p", str(self.port)]
+        return ["ssh", "-i", str(self.key), *where,
                 "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=3"]
 
+    def _tail_console(self):
+        """Debug only: report each line the guest writes to its console, as it appears."""
+        seen, partial = 0, b""
+        while True:
+            alive = self.alive()
+            try:
+                with open(self.console_log, "rb") as f:
+                    f.seek(seen)
+                    data = f.read()
+            except OSError:
+                data = b""
+            seen += len(data)
+            *lines, partial = (partial + data).split(b"\n")
+            for line in lines:
+                if line.strip():
+                    debug(f"guest console: {line.decode(errors='replace').strip()[:110]}")
+            if not alive and not data:
+                return
+            time.sleep(0.02)
+
+    def _ready_command(self):
+        """What the readiness probe runs in the guest. It also makes the directories the forwarded sockets are
+        put in. Over serial, ssh is up before the guest's network is, so when the program may use the network
+        the probe waits (up to 10 seconds) for eth0 to have an address."""
+        command = f"mkdir -p {GUEST_X_DIRECTORY} {GUEST_FORWARD_DIRECTORY}"
+        if self.serial and self.net:
+            command += ("; i=0; while [ $i -lt 100 ] && ! ip -4 addr show eth0 2>/dev/null | grep -q inet; "
+                        "do sleep 0.1; i=$((i+1)); done")
+        return command
+
     def wait_ready(self, user=GUEST_USER, timeout=180):
         """Block until ssh answers. Raises, with the guest's console, if it never does."""
         start = time.monotonic()
+        attempts = 0
         while time.monotonic() - start < timeout:
             if not self.alive():
                 raise Error(f"the VM exited during boot (status {self.proc.returncode}).\n"
                             f"--- qemu:\n{tail(self.qemu_log)}\n--- console:\n{tail(self.console_log)}")
             # stdin closed: ssh would otherwise read (and swallow) the input meant for the program.
             # The probe also makes the directory the forwarded X display socket will be put in.
-            probe = subprocess.run(self._ssh() + [f"{user}@127.0.0.1",
-                                                  f"mkdir -p {GUEST_X_DIRECTORY} {GUEST_FORWARD_DIRECTORY}"],
-                                   capture_output=True, stdin=subprocess.DEVNULL)
+            attempts += 1
+            probe_start = time.monotonic()
+            try:
+                # A probe can find nothing listening yet. Over the network that fails at once; over the
+                # serial port it can wait for the guest to open it, so it is given a few seconds, no more.
+                probe = subprocess.run(self._ssh() + [f"{user}@{self.host}", self._ready_command()],
+                                       capture_output=True, stdin=subprocess.DEVNULL, timeout=15)
+            except subprocess.TimeoutExpired:
+                debug(f"ssh attempt {attempts} timed out after 5s")
+                continue
             if probe.returncode == 0:
-                return time.monotonic() - start
+                waited = time.monotonic() - start
+                debug(f"ssh answered on attempt {attempts} (that attempt took "
+                      f"{time.monotonic() - probe_start:.2f}s); {waited:.2f}s since qemu started")
+                return waited
+            if debugging() and attempts % 10 == 1:
+                debug(f"ssh attempt {attempts} failed after {time.monotonic() - probe_start:.2f}s "
+                      f"(exit {probe.returncode}): {probe.stderr.decode(errors='replace').strip()[-80:]}")
             time.sleep(0.2)
         raise Error(f"the VM did not accept ssh within {timeout}s.\n--- console:\n{tail(self.console_log)}")
 
@@ -165,16 +245,20 @@ class Machine:
             remote = assignments + 'PATH="$HOME/.local/bin:$PATH" exec ' + shlex.join(argv)
         else:
             remote = assignments + "exec sh -l"
-        return self._ssh() + forward + (["-tt"] if tty else ["-T"]) + [f"{user}@127.0.0.1", remote]
+        return self._ssh() + forward + (["-tt"] if tty else ["-T"]) + [f"{user}@{self.host}", remote]
 
     def popen(self, argv, user=GUEST_USER, tty=False, x_socket=None, env=None, forwards=()):
         """Start the command in the guest without waiting for it."""
+        debug(f"running in the guest: {shlex.join(argv) if argv else '(a shell)'}")
         return subprocess.Popen(self.run_command(argv, user, tty, x_socket, env, forwards))
 
     def run(self, argv, user=GUEST_USER, tty=False, env=None, forwards=()):
         """Run a command in the guest and return its exit status. Standard input, output and error
         are the caller's own, so output arrives as the program writes it, stdout and stderr apart."""
-        return subprocess.call(self.run_command(argv, user, tty, env=env, forwards=forwards))
+        debug(f"running in the guest: {shlex.join(argv)}")
+        status = subprocess.call(self.run_command(argv, user, tty, env=env, forwards=forwards))
+        debug(f"the program exited with status {status}")
+        return status
 
     def output(self, argv, user=GUEST_USER):
         """Run a command in the guest and return what it printed."""
@@ -195,8 +279,9 @@ class Machine:
         disk is going to be thrown away anyway. Kills it if a clean power off stalls."""
         if not self.alive():
             return
+        debug(f"stopping the VM ({'clean power off' if clean else 'killing it, the disk is thrown away'})")
         if clean:
-            subprocess.run(self._ssh() + [f"{ADMIN_USER}@127.0.0.1", "sync; poweroff"], capture_output=True,
+            subprocess.run(self._ssh() + [f"{ADMIN_USER}@{self.host}", "sync; poweroff"], capture_output=True,
                            stdin=subprocess.DEVNULL)
             if self.wait_exit(30) is None:
                 log("the VM did not power off, stopping it")
@@ -205,6 +290,7 @@ class Machine:
             if self.wait_exit(10) is None:
                 self.proc.kill()
                 self.proc.wait()
+        debug("the VM has stopped")
 
     def __enter__(self):
         self.start()

@@ -18,9 +18,10 @@ BASE_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE.rpartition('.')[0]}/
 DISK_SIZE = "8G"  # the cloud image is only 128 MiB: far too small to install programs in. Its
                   # first-boot agent (tiny-cloud) grows the filesystem to fill the disk.
 # Raise this whenever PROVISION changes, so images prepared the old way are rebuilt.
-REVISION = 6
+REVISION = 7
 DISPLAY_REVISION = 3   # the first image whose sshd lets the host forward its display socket in
 SHARE_REVISION = 4     # the first image whose guest user has the host's uid, so shared host files are accessible
+SERIAL_REVISION = 7    # the first image that serves ssh on a virtio-serial port, for the serial transport
 VM_EMULATOR_REVISION = 5   # the first image with a terminal emulator (xterm), to run text programs in a window
 
 
@@ -70,6 +71,63 @@ sed -i -e '/^#\?PermitRootLogin/d' -e '/^#\?PasswordAuthentication/d' \
 	-e '/^#\?AllowTcpForwarding/d' -e '/^#\?StreamLocalBindUnlink/d' /etc/ssh/sshd_config
 printf 'PermitRootLogin prohibit-password\nPasswordAuthentication no\nAllowTcpForwarding remote\nStreamLocalBindUnlink yes\n' >> /etc/ssh/sshd_config
 rc-update add sshd default || true
+# Host keys are made now, not on every boot: each run starts from this disk, and making keys takes a while.
+ssh-keygen -A
+
+# The serial transport: when QEMU gives the guest a virtio-serial port, serve one ssh connection at a time
+# on it (sshd -i), forever. With no such port (the network transport) the service does nothing.
+mkdir -p /usr/local/sbin
+cat > /usr/local/sbin/pipvm-serial <<'EOF'
+#!/usr/bin/env python3
+# A virtio-serial port reads as end-of-file while the host is not connected, so sshd -i cannot just be run on it
+# in a loop. Wait until the host has connected (poll stops reporting a hang-up), then serve that connection.
+import glob, os, select, subprocess, sys, time
+
+def find_port():
+	for name in glob.glob("/sys/class/virtio-ports/*/name"):
+		with open(name) as f:
+			if f.read().strip() == "pipvm.control":
+				return "/dev/" + os.path.basename(os.path.dirname(name))
+
+port = find_port()
+if not port:          # the network transport has no such port: nothing to serve
+	sys.exit(0)
+for _ in range(100):
+	if os.path.exists(port):
+		break
+	time.sleep(0.05)
+while True:
+	fd = os.open(port, os.O_RDWR)
+	poll = select.poll()
+	poll.register(fd, select.POLLIN)
+	while True:
+		events = poll.poll(1000)
+		if events and not events[0][1] & select.POLLHUP:
+			break
+	subprocess.run(["/usr/sbin/sshd", "-i", "-e"], stdin=fd, stdout=fd, stderr=subprocess.DEVNULL)
+	os.close(fd)
+EOF
+chmod 755 /usr/local/sbin/pipvm-serial
+cat > /etc/init.d/pipvm-serial <<'EOF'
+#!/sbin/openrc-run
+description="ssh over the virtio-serial port"
+command=/usr/local/sbin/pipvm-serial
+command_background=yes
+pidfile=/run/pipvm-serial.pid
+depend() {
+	need localmount
+	after modules hwdrivers
+}
+EOF
+chmod 755 /etc/init.d/pipvm-serial
+rc-update add pipvm-serial boot
+
+# A throwaway VM needs none of these: the clock is the host's, nothing logs anywhere that is read, the
+# disk is not swapped to, and it is powered off with a command, not a button. Start the rest in parallel.
+for service in chronyd; do rc-update del "$service" default || true; done
+for service in hwclock swap syslog acpid; do rc-update del "$service" boot || true; done
+sed -i -e '/^#\?rc_parallel=/d' /etc/rc.conf
+echo 'rc_parallel="YES"' >> /etc/rc.conf
 
 # The first-boot agent has done its job: later boots need not wait for it to look for a config disk.
 for service in tiny-cloud-early tiny-cloud-main tiny-cloud-final; do
