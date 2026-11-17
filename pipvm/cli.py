@@ -192,6 +192,27 @@ def transport_wanted(flag, app):
     return wanted
 
 
+def direct_boot(flag, app, transport):
+    """(kernel, initramfs, command line) to boot the kernel directly, skipping the bootloader (and, on a new enough
+    image, OpenRC): this run's --direct-boot / --no-direct-boot, then the default, which is on for the serial
+    transport. None means the normal boot from the disk."""
+    if flag is False or (flag is None and transport != "serial"):
+        return None
+    revision = image.base_revision(app.info().get("base", ""))
+    if revision < image.SERIAL_REVISION:
+        if flag:
+            raise Error(f"{app.name} was installed on an older image that cannot be booted directly; "
+                        f"reinstall it: {reinstall_hint(app)}")
+        return None
+    try:
+        kernel, initrd = image.ensure_kernel(revision)
+    except Error as error:
+        log(f"booting from the disk instead of directly: {error}")
+        return None
+    append = image.KERNEL_APPEND + (f" init={image.INIT_PATH}" if revision >= image.INIT_REVISION else "")
+    return kernel, initrd, append
+
+
 def xephyr_wanted(flag, app):
     return feature_wanted("xephyr", flag, app, image.DISPLAY_REVISION, "show windows")
 
@@ -294,6 +315,7 @@ def run(args):
         raise Error(f"{app.name} runs in a terminal window, which is shown through Xephyr, "
                     f"so it cannot be run with --no-xephyr")
     debug(f"run {args.name}: ready to start the VM")
+    transport = transport_wanted(args.transport, app)
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
         forwards, env = [], {}
         if hostrun_wanted(args.hostrun, app):   # the host's hostrun socket, forwarded into the VM
@@ -304,7 +326,7 @@ def run(args):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus.GUEST_SOCKET}"
         with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
                      cpus=args.cpus, shares=[config] if config else [],
-                     transport=transport_wanted(args.transport, app)) as machine:
+                     transport=transport, boot=direct_boot(args.direct_boot, app, transport)) as machine:
             machine.wait_ready()
             machine.mount_shares()
             if args.in_terminal:      # already in a window on the host: the program gets its terminal
@@ -467,6 +489,9 @@ def parser():
                              "serial port that is a socket file in a private directory: no port, and with no "
                              "network the guest has no network card). Without this, the app's saved setting is used "
                              "(see `pip-vm set`), and then the default: net")
+    runner.add_argument("--direct-boot", action=argparse.BooleanOptionalAction, default=None,
+                        help="Start the kernel directly, skipping the bootloader (and OpenRC, on a new enough image), "
+                             "which is much faster. The default is on for --transport serial, off otherwise")
     runner.add_argument("--hostrun", action=argparse.BooleanOptionalAction, default=None,
                         help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
                              "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "

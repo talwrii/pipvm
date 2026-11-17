@@ -43,7 +43,9 @@ class Machine:
     """
 
     def __init__(self, disk, logs, *, key, net=False, snapshot=False, seed=None, memory="1G", cpus=2, shares=(),
-                 transport="net"):
+                 transport="net", boot=None):
+        # boot: (kernel, initramfs, command line) to start the kernel directly, skipping the bootloader
+        self.boot = boot
         if transport not in TRANSPORTS:
             raise Error(f"unknown transport {transport!r}: use one of {', '.join(TRANSPORTS)}")
         self.transport = transport
@@ -94,6 +96,12 @@ class Machine:
                     "-device", "virtserialport,chardev=ctl,name=pipvm.control"]
         if not (self.serial and not self.net):   # a serial machine without the network has no network card
             cmd += ["-netdev", netdev, "-device", "virtio-net-pci,netdev=n0"]
+        if self.boot:
+            kernel, initrd, append = self.boot
+            # a disk with a boot index is for the firmware to boot from; the kernel is booted directly instead
+            cmd = [arg.replace(",bootindex=0", "") for arg in cmd]
+            cmd += ["-kernel", str(kernel), "-initrd", str(initrd),
+                    "-append", append + (" pipvm.net=1" if self.net else "")]
         if self.snapshot:
             cmd.append("-snapshot")
         if self.seed:
@@ -130,7 +138,7 @@ class Machine:
                         "Check that your user may use KVM (the kvm group, or an ACL).")
         self.logs.mkdir(parents=True, exist_ok=True)
         self.console_log.write_text("")
-        debug(f"qemu: starting ({self.memory}, {self.cpus} cpus, net {'on' if self.net else 'off'}, {self.transport} transport, "
+        debug(f"qemu: starting ({self.memory}, {self.cpus} cpus, net {'on' if self.net else 'off'}, {self.transport} transport, {'direct' if self.boot else 'disk'} boot, "
               f"{'snapshot' if self.snapshot else 'writes to the disk'}, {len(self.shares)} share(s))")
         with open(self.qemu_log, "wb") as err:
             self.proc = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
@@ -186,7 +194,7 @@ class Machine:
         the probe waits (up to 10 seconds) for eth0 to have an address."""
         command = f"mkdir -p {GUEST_X_DIRECTORY} {GUEST_FORWARD_DIRECTORY}"
         if self.serial and self.net:
-            command += ("; i=0; while [ $i -lt 100 ] && ! ip -4 addr show eth0 2>/dev/null | grep -q inet; "
+            command += ("; i=0; while [ $i -lt 100 ] && ! /sbin/ip -4 addr show eth0 2>/dev/null | grep -q inet; "
                         "do sleep 0.1; i=$((i+1)); done")
         return command
 

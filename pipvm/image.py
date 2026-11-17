@@ -18,9 +18,10 @@ BASE_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE.rpartition('.')[0]}/
 DISK_SIZE = "8G"  # the cloud image is only 128 MiB: far too small to install programs in. Its
                   # first-boot agent (tiny-cloud) grows the filesystem to fill the disk.
 # Raise this whenever PROVISION changes, so images prepared the old way are rebuilt.
-REVISION = 7
+REVISION = 8
 DISPLAY_REVISION = 3   # the first image whose sshd lets the host forward its display socket in
 SHARE_REVISION = 4     # the first image whose guest user has the host's uid, so shared host files are accessible
+INIT_REVISION = 8      # the first image with pipvm-init, a minimal init that boots much faster than OpenRC
 SERIAL_REVISION = 7    # the first image that serves ssh on a virtio-serial port, for the serial transport
 VM_EMULATOR_REVISION = 5   # the first image with a terminal emulator (xterm), to run text programs in a window
 
@@ -108,6 +109,50 @@ while True:
 	os.close(fd)
 EOF
 chmod 755 /usr/local/sbin/pipvm-serial
+cat > /usr/local/sbin/pipvm-init <<'EOF'
+#!/bin/sh
+# A minimal init for a throwaway VM, instead of OpenRC. The kernel runs it as PID 1 (init=...).
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+# /dev first: everything after it redirects to /dev/null, which exists only once devtmpfs is mounted. The
+# kernel makes the device nodes root-only; OpenRC's devfs and mdev make the standard ones world-usable.
+mount -t devtmpfs devtmpfs /dev
+chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx
+chgrp tty /dev/tty /dev/ptmx
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+ln -sf /proc/self/fd /dev/fd
+ln -sf /proc/self/fd/0 /dev/stdin
+ln -sf /proc/self/fd/1 /dev/stdout
+ln -sf /proc/self/fd/2 /dev/stderr
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+mount -o remount,rw /
+mkdir -p /run/sshd /var/empty
+hostname localhost
+ip link set lo up
+
+# the network, only when the machine has it (the host passes pipvm.net=1): QEMU's user-mode network is always
+# 10.0.2.0/24 with the gateway at .2 and the name server at .3
+case " $(cat /proc/cmdline) " in
+*" pipvm.net=1 "*)
+	modprobe virtio_net 2>/dev/null
+	ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up && ip route add default via 10.0.2.2
+	echo "nameserver 10.0.2.3" > /etc/resolv.conf
+	;;
+esac
+
+# ssh over the serial port, if the machine has one
+/usr/local/sbin/pipvm-serial &
+
+# PID 1 must not exit. Reap children, and power off when asked (busybox poweroff signals PID 1).
+trap 'sync; poweroff -f' USR2 TERM
+while :; do sleep 3600 & wait $!; done
+EOF
+chmod 755 /usr/local/sbin/pipvm-init
 cat > /etc/init.d/pipvm-serial <<'EOF'
 #!/sbin/openrc-run
 description="ssh over the virtio-serial port"
@@ -226,6 +271,39 @@ def _guest_log(image, scratch):
         return ""
     finally:
         raw.unlink(missing_ok=True)
+
+
+# What the kernel is given when pip-vm boots it directly, skipping the bootloader: quiet, because printing the boot
+# messages to the serial console costs a third of a second.
+INIT_PATH = "/usr/local/sbin/pipvm-init"
+KERNEL_APPEND = ("root=LABEL=/ modules=sd-mod,usb-storage,ext4,ena,gve,mana console=ttyS0,115200n8 "
+                 "quiet no_timer_check tsc=reliable i8042.noaux")
+
+
+def ensure_kernel(revision):
+    """(kernel, initramfs) of the prepared image of this revision, copied out of it once so that QEMU can boot
+    them directly."""
+    folder = cache_dir() / f"kernel-alpine-{ALPINE}-r{revision}"
+    wanted = [folder / "vmlinuz-virt", folder / "initramfs-virt"]
+    if all(path.exists() for path in wanted):
+        return wanted
+    prepared = cache_dir() / f"alpine-{ALPINE}-pipvm-r{revision}.qcow2"
+    if not prepared.exists():
+        raise Error(f"the prepared image {prepared.name} is gone, so its kernel cannot be copied out")
+    log(f"copying the kernel out of the r{revision} image, once")
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="pipvm-kernel-") as logs, \
+            Machine(prepared, logs, key=ensure_key(), snapshot=True) as machine:
+        machine.wait_ready()
+        for path in wanted:
+            data = subprocess.run(machine.run_command(["cat", f"/boot/{path.name}"], user="root"),
+                                  capture_output=True, stdin=subprocess.DEVNULL, timeout=120).stdout
+            if not data:
+                raise Error(f"could not read /boot/{path.name} from the image")
+            part = path.with_name(path.name + ".part")
+            part.write_bytes(data)
+            part.replace(path)
+    return wanted
 
 
 def prepared_path():
