@@ -34,6 +34,10 @@ cowsay -t "hello"                       # a command like pipx's: each run starts
 pip-vm run cowsay -- -t "hello"          # the same without the command on your PATH
 echo hi | pip-vm run --exe cat cowsay    # --exe: the program to run, when it is not named like the package
 pip-vm run --net httpie -- example.com   # let this run use the internet (it has none by default)
+pip-vm install --allow-net httpie        # or let the app use the internet on every run (a saved setting)
+pip-vm set httpie net off                # change that later: on, off, or default
+pip-vm run --dbus org.freedesktop.Notifications app   # let this run call that host D-Bus service, and no other
+pip-vm run --hostrun app                 # let the app ask the host to run commands your policy allows
 pip-vm run --shell cowsay                # a shell in the VM, to look around
 pip-vm list
 pip-vm uninstall cowsay
@@ -44,7 +48,19 @@ Options for `run` go before the app's name; everything after `--` is passed to t
 `$PIPVM_BIN_DIR`), like pipx does. The script just runs `pip-vm run --exe COMMAND NAME -- "$@"`, so the
 command always runs in a VM. A file that is already there and is not pipvm's own script is never overwritten
 (pipvm says so, and you can still use `pip-vm run --exe`). `uninstall` removes only the scripts pipvm wrote.
-Commands started this way have no network; to give one network access run it with `pip-vm run --net` instead.
+Commands started this way have no network unless the app has the saved `net` setting
+(`pip-vm install --allow-net`, or `pip-vm set NAME net on`); `pip-vm run --net` or `--no-net` overrides it for one run.
+
+### Reaching the host, narrowly
+Everything below is off unless you ask for it, and each uses a unix socket forwarded into the VM over ssh,
+so no directory is shared and no network is needed.
+
+* **`--dbus SERVICE`** (this run only, repeatable): runs `xdg-dbus-proxy` on the host so the program can call
+  just those well-known session-bus services. It never sees the real bus. Needs `xdg-dbus-proxy`.
+* **`--hostrun`** (or `pip-vm set NAME hostrun on`, `install --hostrun`): starts `pip-vm-hostrun serve NAME`
+  for the run and forwards its socket; inside the VM, `hostrun COMMAND` asks the host to run COMMAND, which a
+  policy file (`~/.config/pip-vm/hostrun/NAME.policy`) allows, denies or asks you about. The package is in
+  [`hostrun/`](hostrun/README.md); install it on the host with `pipx install ./hostrun`.
 
 * The program runs in the guest as an unprivileged user. QEMU itself runs as you, not root.
 * A **new machine is started for every run**, and everything the program writes to its disk is thrown
@@ -75,7 +91,8 @@ log if preparing the image fails.
 ## Limits
 * A VM protects your machine from the program. It does not protect the internet from the program when
   `--net` is on.
-* Programs cannot yet read or write your files, or open windows: file sharing and display are not implemented.
+* Programs see only what you pass on standard input and output, their own `~/.config/<app>`, and any
+  `--share` directories; windows go through a nested Xephyr, not your X server.
 * QEMU and the Linux guest are themselves code that could have bugs; a VM is a stronger boundary than a
   container, not an absolute one.
 
