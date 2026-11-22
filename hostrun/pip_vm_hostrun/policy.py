@@ -1,6 +1,7 @@
 """The policy file: which commands a jail may run on the host.
 
-One rule per line, first match wins, and a command that matches nothing is asked about:
+One rule per line, first match wins, and a command that matches nothing is refused (or asked about, if the
+server was started with --ask-unknown):
 
     allow podman ps ...
     ask   sudo iw phy * set netns *
@@ -51,11 +52,18 @@ def matches(rule, argv):
     return all(fnmatch.fnmatchcase(arg, pat) for arg, pat in zip(argv, rule.patterns))
 
 
-def decide(rules, argv):
+def find(rules, argv):
+    """The first rule that matches argv, or None."""
     for rule in rules:
         if matches(rule, argv):
-            return rule.action
-    return "ask"
+            return rule
+    return None
+
+
+def decide(rules, argv, unknown="deny"):
+    """allow, ask or deny: the first matching rule's action, else UNKNOWN."""
+    rule = find(rules, argv)
+    return rule.action if rule else unknown
 
 
 def exact_rule(argv):

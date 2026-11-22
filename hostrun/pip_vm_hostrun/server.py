@@ -5,6 +5,7 @@ the jail. Nothing but the argv comes from the jail (no environment, no working d
 the command runs with the server's own environment, as you.
 """
 import base64
+import difflib
 import json
 import os
 import shlex
@@ -21,34 +22,45 @@ from .common import (CHUNK, MAX_REQUEST, SOCKET_NAME, HostrunError, check_argv, 
                      hostrun_dir, policy_path)
 
 MAX_OUTPUT = 64 << 20  # bytes of output per command, then it is killed
+MAX_POLICY = 200_000   # bytes of a proposed policy
 
 
 def _isatty(fd):
     return os.isatty(fd)
 
 
-def tty_approver(shown, argv):
-    """Ask on your terminal. Returns "once", "always" or "no"."""
+def tty_approver(shown, argv, heading=None):
+    """Ask on your terminal. Returns "once", "always" or "no". ARGV None means a policy is being proposed:
+    SHOWN is then its whole text, and the only answers are yes and no."""
+    text = "\n".join("    " + line for line in shown.splitlines())
+    options = ("[y]es / [N]o: " if argv is None else "[y]es once / [a]lways this exact command / [N]o: ")
     with open("/dev/tty", "r+") as tty:
-        tty.write(f"\nhostrun: the jail asks to run on the host:\n    {shown}\n"
-                  f"[y]es once / [a]lways this exact command / [N]o: ")
+        tty.write(f"\nhostrun: {heading or 'the jail asks to run on the host:'}\n{text}\n{options}")
         tty.flush()
         answer = tty.readline().strip().lower()
-    return {"y": "once", "yes": "once", "a": "always", "always": "always"}.get(answer, "no")
+    answers = {"y": "once", "yes": "once"} if argv is None else \
+        {"y": "once", "yes": "once", "a": "always", "always": "always"}
+    return answers.get(answer, "no")
 
 
 def command_approver(command):
     """Approve by running your own command with the shown argv as its one argument (exit 0 = yes)."""
     base = shlex.split(command)
 
-    def approve(shown, argv):
-        return "once" if subprocess.run(base + [shown]).returncode == 0 else "no"
+    def approve(shown, argv, heading=None):
+        message = f"{heading}\n{shown}" if heading else shown
+        return "once" if subprocess.run(base + [message]).returncode == 0 else "no"
     return approve
 
 
 class Server:
-    def __init__(self, name, *, approver=tty_approver, policy_file=None, timeout=300, directory=None):
+    def __init__(self, name, *, approver=tty_approver, policy_file=None, timeout=300, directory=None,
+                 ask_unknown=False, log=None):
+        """ask_unknown: a command that matches no rule is asked about, and the jail may propose a policy. By
+        default it is refused. log: called with a line about each refusal."""
         self.name = name
+        self.ask_unknown = ask_unknown
+        self._log = log or (lambda message: None)
         self.directory = Path(directory) if directory else hostrun_dir(name)
         self.policy_file = Path(policy_file) if policy_file else policy_path(name)
         self.approver = approver
@@ -144,18 +156,32 @@ class Server:
         line = f.readline(MAX_REQUEST + 1)
         if len(line) > MAX_REQUEST or not line.endswith(b"\n"):
             raise HostrunError("request too large or incomplete")
+        proposed = None
         try:
             request = json.loads(line)
-            argv = check_argv(request["argv"])
-            data = base64.b64decode(request["input"]) if request.get("input") is not None else None
-            tty = request.get("tty", [False, False, False])
-            if not (isinstance(tty, list) and len(tty) == 3 and all(isinstance(t, bool) for t in tty)):
+            if not isinstance(request, dict):
                 raise ValueError
+            if request.get("op") == "propose-policy":
+                proposed = request["text"]
+                if not isinstance(proposed, str):
+                    raise ValueError
+            elif "op" in request:
+                raise ValueError
+            else:
+                argv = check_argv(request["argv"])
+                data = base64.b64decode(request["input"]) if request.get("input") is not None else None
+                tty = request.get("tty", [False, False, False])
+                if not (isinstance(tty, list) and len(tty) == 3 and all(isinstance(t, bool) for t in tty)):
+                    raise ValueError
         except (ValueError, KeyError, TypeError):
             raise HostrunError("malformed request") from None
+        if proposed is not None:
+            self._propose_policy(proposed, send)
+            return
 
         shown = display(argv)
-        action = policy.decide(self._rules(), argv)
+        rule = policy.find(self._rules(), argv)
+        action = rule.action if rule else ("ask" if self.ask_unknown else "deny")
         if action == "ask":
             with self._ask_lock:
                 try:
@@ -166,9 +192,63 @@ class Server:
                 self._remember(argv)
             action = "allow" if answer in ("once", "always") else "deny"
         if action != "allow":
-            send({"denied": f"not allowed on the host: {shown}"})
+            if rule is None:
+                self._log(f"hostrun: refused, no policy rule matches: {shown}")
+                send({"denied": f"no policy rule matches: {shown} "
+                                f"(only a host started with --ask-unknown asks about commands like this)"})
+            else:
+                self._log(f"hostrun: refused: {shown}")
+                send({"denied": f"not allowed on the host: {shown}"})
             return
         self._execute(argv, data, send, tty)
+
+    def _propose_policy(self, text, send):
+        """The jail offers a policy. Only a host that asks about unknown commands listens. It shows you the
+        whole text (and, if there is a policy already, what would change) and replaces the policy only if you
+        say yes; the previous one is kept beside it as NAME.policy.old."""
+        if not self.ask_unknown:
+            self._log("hostrun: refused a proposed policy: this host was not started with --ask-unknown")
+            send({"denied": "the host only accepts a proposed policy when it was started with --ask-unknown"})
+            return
+        if len(text) > MAX_POLICY or "\0" in text:
+            raise HostrunError("the proposed policy is too large or has a NUL in it")
+        rules = policy.parse(text)
+        if not rules:
+            raise HostrunError("the proposed policy has no rules")
+        try:
+            existing = self.policy_file.read_text()
+        except FileNotFoundError:
+            existing = None
+        if existing == text:
+            send({"policy": "unchanged", "path": str(self.policy_file)})
+            return
+        backup = self.policy_file.with_name(self.policy_file.name + ".old")
+        heading = f"the jail proposes this policy for {self.name} ({len(rules)} rules):"
+        shown = text.rstrip("\n")
+        if existing is not None:
+            changes = "\n".join(difflib.unified_diff(existing.splitlines(), text.splitlines(), "existing policy",
+                                                     "proposed policy", lineterm="", n=2))
+            heading = (f"the jail proposes this policy for {self.name} ({len(rules)} rules). It REPLACES "
+                       f"{self.policy_file}; the old one is kept as {backup}:")
+            shown += f"\n\n--- what changes ---\n{changes}"
+        with self._ask_lock:
+            try:
+                answer = self.approver(shown, None, heading=heading)
+            except OSError as e:
+                raise HostrunError(f"could not ask for approval: {e}") from None
+        if answer not in ("once", "always"):
+            self._log("hostrun: the proposed policy was not accepted")
+            send({"denied": "the policy was not accepted"})
+            return
+        self.policy_file.parent.mkdir(parents=True, exist_ok=True)
+        if existing is not None:
+            backup.write_text(existing)
+            backup.chmod(0o600)
+        temporary = self.policy_file.with_name(self.policy_file.name + ".tmp")
+        temporary.write_text(text)
+        temporary.chmod(0o600)
+        os.replace(temporary, self.policy_file)
+        send({"policy": "installed" if existing is None else "replaced", "path": str(self.policy_file)})
 
     def _stdio(self, tty, data):
         """(stdin, stdout, stderr) for the command.

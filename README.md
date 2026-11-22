@@ -59,7 +59,9 @@ so no directory is shared and no network is needed.
   just those well-known session-bus services. It never sees the real bus. Needs `xdg-dbus-proxy`.
 * **`--hostrun`** (or `pip-vm set NAME hostrun on`, `install --hostrun`): starts `pip-vm-hostrun serve NAME`
   for the run and forwards its socket; inside the VM, `hostrun COMMAND` asks the host to run COMMAND, which a
-  policy file (`~/.config/pip-vm/hostrun/NAME.policy`) allows, denies or asks you about. The package is in
+  policy file (`~/.config/pip-vm/hostrun/NAME.policy`) allows, denies or asks you about; a command no rule
+  matches is refused. `pip-vm run --hostrun-ask-unknown NAME ...` asks about those instead, and lets the
+  program propose a policy (shown to you whole). `pip-vm info NAME --hostrun-policy` prints the policy. The package is in
   [`hostrun/`](hostrun/README.md); install it on the host with `pipx install ./hostrun`.
 
 * The program runs in the guest as an unprivileged user. QEMU itself runs as you, not root.

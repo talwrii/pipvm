@@ -24,7 +24,8 @@ the host, which decides whether to run it. So a tool can be written once and wor
   to the socket's path. If it is set and there is no server, you get an error, never a silent local run.
 - **Only an argv crosses.** A list of strings: no shell, no environment, no working directory.
   The command runs as you, with the server's environment. Output and the exit status stream back.
-- **A policy decides**, first match wins, and a command that matches nothing is *asked about*:
+- **A policy decides**, first match wins, and a command that matches nothing is **refused** (the jail is
+  told which command and why, and the server prints it on its terminal):
 
         allow podman ps ...
         ask   sudo iw phy * set netns *
@@ -32,7 +33,13 @@ the host, which decides whether to run it. So a tool can be written once and wor
 
   Each word is an fnmatch glob for the argv word in that position (`*` never spans words), and a
   final `...` means "and anything after". `allow` needs at least one word, so it cannot be written
-  as allow-everything by accident.
+  as allow-everything by accident. An `ask` rule asks you every time, whatever the mode.
+- **`--ask-unknown`** is the opt-in for making a policy: a command no rule matches is then *asked about*
+  instead of refused, and the jail may **propose a policy**. A proposal shows you its whole text, and, if a
+  policy already exists, what would change. It is written (mode 600) only if you say yes, and it replaces
+  the existing policy, which is kept beside it as `NAME.policy.old`. A server not started with
+  `--ask-unknown` refuses proposals. Set `HOSTRUN_APPROVE_CMD` (or `--approve-cmd`) to be asked by a command of your own, such as a
+  dialog, instead of on the terminal.
 - **Terminals.** If the jailed caller's stdin, stdout or stderr is a terminal (and not captured), the
   command gets the server's terminal in that place, so `sudo` can prompt you and a full-screen program
   can draw. Run the server in the terminal you are working in (pip-vm does this for you). Otherwise
@@ -54,6 +61,12 @@ the host, which decides whether to run it. So a tool can be written once and wor
     output(["id", "-u"])                                                # stdout as text; raises if it fails
 
 `Denied` means the host said no. `HostrunError` covers everything else (no server, too long, timed out).
+
+    from pip_vm_hostrun import propose_policy
+    propose_policy("allow podman ps ...\n")     # -> ("installed" | "replaced" | "unchanged", path)
+
+offers the host a policy for this jail. It raises `Denied` unless the server was started with `--ask-unknown`
+and you accept it.
 
 ## What this is not
 

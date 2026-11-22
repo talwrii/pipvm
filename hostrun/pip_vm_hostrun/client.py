@@ -46,7 +46,7 @@ def output(argv, **kw):
     return run(argv, capture_output=True, text=True, check=True, **kw).stdout
 
 
-def _remote(argv, input, capture, timeout):
+def _connect(timeout=None):
     path = socket_path()
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.settimeout(timeout)
@@ -55,6 +55,32 @@ def _remote(argv, input, capture, timeout):
     except OSError as e:
         raise HostrunError(f"cannot reach the host at {path} ({e.strerror}): is "
                            f"`pip-vm-hostrun serve NAME` running on the host?") from None
+    return conn
+
+
+def propose_policy(text):
+    """Offer the host a policy for this jail. The host shows its whole text to you and writes it only if you
+    say yes, and only if it was started with --ask-unknown. Returns (what happened, the path): "installed",
+    "replaced" (the previous policy is kept beside it as PATH.old) or "unchanged"."""
+    if not jailed():
+        raise HostrunError("not in a jail (HOSTRUN_SOCKET is not set): there is no host to propose a policy to")
+    conn = _connect()
+    with conn, conn.makefile("rwb") as f:
+        f.write(json.dumps({"v": 1, "op": "propose-policy", "text": text}).encode() + b"\n")
+        f.flush()
+        for line in f:
+            frame = json.loads(line)
+            if "policy" in frame:
+                return frame["policy"], frame["path"]
+            if "denied" in frame:
+                raise Denied(frame["denied"])
+            if "error" in frame:
+                raise HostrunError(frame["error"])
+    raise HostrunError("the host closed the connection without an answer")
+
+
+def _remote(argv, input, capture, timeout):
+    conn = _connect(timeout)
     request = {"v": 1, "argv": argv}
     if input is not None:
         request["input"] = base64.b64encode(input).decode()

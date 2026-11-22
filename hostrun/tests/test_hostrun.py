@@ -9,14 +9,41 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pip_vm_hostrun import Denied, HostrunError, call, jailed, output, run
-from pip_vm_hostrun import policy
+from pip_vm_hostrun import Denied, HostrunError, call, jailed, output, propose_policy, run
+from pip_vm_hostrun import cli, policy
 from pip_vm_hostrun.common import check_argv, display
 from pip_vm_hostrun.server import Server
 
 
+class ServeOptions(unittest.TestCase):
+    def parse(self, *argv, env=None):
+        with patch.dict(os.environ, env or {}, clear=False):
+            if env is None:
+                os.environ.pop("HOSTRUN_APPROVE_CMD", None)
+            return cli.server_parser().parse_args(["serve", *argv, "tool"])
+
+    def test_no_approver_and_refusing_unknown_commands_by_default(self):
+        args = self.parse()
+        self.assertIsNone(args.approve_cmd)
+        self.assertFalse(args.ask_unknown)
+
+    def test_the_approver_comes_from_the_environment(self):
+        self.assertEqual(self.parse(env={"HOSTRUN_APPROVE_CMD": "my-approver --gui"}).approve_cmd,
+                         "my-approver --gui")
+
+    def test_the_flag_beats_the_environment(self):
+        args = self.parse("--approve-cmd", "other", env={"HOSTRUN_APPROVE_CMD": "mine"})
+        self.assertEqual(args.approve_cmd, "other")
+
+    def test_an_empty_environment_variable_means_the_terminal(self):
+        self.assertIsNone(self.parse(env={"HOSTRUN_APPROVE_CMD": ""}).approve_cmd)
+
+    def test_ask_unknown_is_a_flag(self):
+        self.assertTrue(self.parse("--ask-unknown").ask_unknown)
+
+
 class PolicyTests(unittest.TestCase):
-    def test_first_match_wins_and_default_is_ask(self):
+    def test_first_match_wins_and_unknown_is_refused_by_default(self):
         rules = policy.parse("""
             # comment
             deny  sudo ...
@@ -26,15 +53,18 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.decide(rules, ["sudo", "ls"]), "deny")
         self.assertEqual(policy.decide(rules, ["podman", "ps", "-a"]), "allow")
         self.assertEqual(policy.decide(rules, ["podman", "ps"]), "allow")
-        self.assertEqual(policy.decide(rules, ["podman", "rm"]), "ask")
-        self.assertEqual(policy.decide(rules, ["iw", "phy", "phy1", "set", "netns", "12"]), "ask")
-        self.assertEqual(policy.decide([], ["anything"]), "ask")
+        self.assertEqual(policy.decide(rules, ["podman", "rm"]), "deny")
+        self.assertEqual(policy.decide(rules, ["iw", "phy", "phy1", "set", "netns", "12"]), "ask")   # an explicit ask
+        self.assertEqual(policy.decide([], ["anything"]), "deny")
+        self.assertEqual(policy.decide([], ["anything"], unknown="ask"), "ask")
+        self.assertIsNone(policy.find(rules, ["podman", "rm"]))
+        self.assertEqual(policy.find(rules, ["sudo", "ls"]).action, "deny")
 
     def test_globs_do_not_span_words_and_lengths_must_match(self):
         rules = policy.parse("allow echo *")
         self.assertEqual(policy.decide(rules, ["echo", "a"]), "allow")
-        self.assertEqual(policy.decide(rules, ["echo", "a", "b"]), "ask")   # no `...`
-        self.assertEqual(policy.decide(rules, ["echo"]), "ask")
+        self.assertEqual(policy.decide(rules, ["echo", "a", "b"]), "deny")   # no `...`
+        self.assertEqual(policy.decide(rules, ["echo"]), "deny")
 
     def test_allow_everything_is_not_expressible_by_accident(self):
         with self.assertRaises(HostrunError):
@@ -48,7 +78,7 @@ class PolicyTests(unittest.TestCase):
         argv = ["echo", "a*b", "it's [x]"]
         rules = policy.parse(policy.exact_rule(argv))
         self.assertEqual(policy.decide(rules, argv), "allow")
-        self.assertEqual(policy.decide(rules, ["echo", "aXb", "it's [x]"]), "ask")
+        self.assertEqual(policy.decide(rules, ["echo", "aXb", "it's [x]"]), "deny")
 
 
 class ValidationTests(unittest.TestCase):
@@ -80,7 +110,7 @@ class Roundtrip(unittest.TestCase):
         self.asked = []
         self.answer = "no"
         self.server = Server("t", approver=self.approve, policy_file=self.tmp / "t.policy",
-                             directory=self.tmp / "d", timeout=5)
+                             directory=self.tmp / "d", timeout=5, ask_unknown=True)
         self.server.bind()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         env = patch.dict(os.environ, {"HOSTRUN_SOCKET": str(self.server.socket_path)})
@@ -88,8 +118,9 @@ class Roundtrip(unittest.TestCase):
         self.addCleanup(env.stop)
         self.addCleanup(self.server.close)
 
-    def approve(self, shown, argv):
+    def approve(self, shown, argv, heading=None):
         self.asked.append(argv)
+        self.shown = (shown, heading)
         return self.answer
 
     def policy(self, text):
@@ -225,6 +256,203 @@ class Roundtrip(unittest.TestCase):
         d.chmod(0o755)
         with self.assertRaises(HostrunError):
             Server("t3", directory=d).bind()
+
+
+class DefaultDeny(unittest.TestCase):
+    """A host that was not told to ask about unknown commands refuses them, and says so."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="hr"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.asked, self.logged = [], []
+        self.server = Server("t", approver=lambda shown, argv, heading=None: self.asked.append(argv) or "once",
+                             policy_file=self.tmp / "t.policy", directory=self.tmp / "d", timeout=5,
+                             log=self.logged.append)
+        self.server.bind()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        env = patch.dict(os.environ, {"HOSTRUN_SOCKET": str(self.server.socket_path)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.server.close)
+
+    def policy(self, text):
+        (self.tmp / "t.policy").write_text(text)
+
+    def test_an_unknown_command_is_refused_without_asking_and_the_refusal_is_logged(self):
+        self.policy("allow true\n")
+        with self.assertRaises(Denied) as caught:
+            output(["echo", "hi"])
+        self.assertEqual(self.asked, [])
+        self.assertIn("no policy rule matches: echo hi", str(caught.exception))
+        self.assertIn("--ask-unknown", str(caught.exception))
+        self.assertEqual(self.logged, ["hostrun: refused, no policy rule matches: echo hi"])
+
+    def test_with_no_policy_file_at_all_everything_is_refused(self):
+        with self.assertRaises(Denied):
+            output(["true"])
+        self.assertEqual(self.asked, [])
+
+    def test_allowed_commands_still_run(self):
+        self.policy("allow echo ...\n")
+        self.assertEqual(output(["echo", "hi"]), "hi\n")
+        self.assertEqual(self.logged, [])
+
+    def test_an_explicit_ask_rule_still_asks(self):
+        self.policy("ask echo ...\n")
+        self.assertEqual(output(["echo", "hi"]), "hi\n")
+        self.assertEqual(self.asked, [["echo", "hi"]])
+
+    def test_a_deny_rule_is_reported_as_one(self):
+        self.policy("deny rm ...\n")
+        with self.assertRaises(Denied) as caught:
+            output(["rm", "x"])
+        self.assertIn("not allowed on the host", str(caught.exception))
+        self.assertEqual(self.logged, ["hostrun: refused: rm x"])
+
+    def test_a_proposed_policy_is_refused_and_nothing_is_asked_or_written(self):
+        with self.assertRaises(Denied) as caught:
+            propose_policy("allow true\n")
+        self.assertIn("--ask-unknown", str(caught.exception))
+        self.assertEqual(self.asked, [])
+        self.assertFalse((self.tmp / "t.policy").exists())
+
+
+class Proposals(Roundtrip):
+    """A host that asks about unknown commands also takes a proposed policy, after showing all of it."""
+
+    POLICY = "# rules\nallow echo ...\nask   sudo ...\n"
+
+    def test_a_new_policy_is_shown_whole_and_written_private_when_accepted(self):
+        self.answer = "once"
+        self.assertEqual(propose_policy(self.POLICY), ("installed", str(self.tmp / "t.policy")))
+        shown, heading = self.shown
+        self.assertIn("allow echo ...", shown)
+        self.assertIn("ask   sudo ...", shown)
+        self.assertIn("2 rules", heading)
+        self.assertEqual((self.tmp / "t.policy").read_text(), self.POLICY)
+        self.assertEqual(stat.S_IMODE((self.tmp / "t.policy").stat().st_mode), 0o600)
+        self.assertEqual(self.asked, [None])
+        self.assertEqual(output(["echo", "hi"]), "hi\n")     # and it is the policy from now on
+
+    def test_declining_writes_nothing(self):
+        self.answer = "no"
+        with self.assertRaises(Denied):
+            propose_policy(self.POLICY)
+        self.assertFalse((self.tmp / "t.policy").exists())
+
+    def test_the_same_policy_again_asks_nothing(self):
+        self.policy(self.POLICY)
+        self.assertEqual(propose_policy(self.POLICY), ("unchanged", str(self.tmp / "t.policy")))
+        self.assertEqual(self.asked, [])
+
+    def test_a_different_policy_is_replaced_after_showing_what_changes_and_the_old_one_is_kept(self):
+        self.policy("allow mine ...\n")
+        self.answer = "once"
+        what, path = propose_policy(self.POLICY)
+        self.assertEqual((what, path), ("replaced", str(self.tmp / "t.policy")))
+        self.assertEqual((self.tmp / "t.policy").read_text(), self.POLICY)
+        self.assertEqual((self.tmp / "t.policy.old").read_text(), "allow mine ...\n")
+        self.assertEqual(stat.S_IMODE((self.tmp / "t.policy.old").stat().st_mode), 0o600)
+        shown, heading = self.shown
+        self.assertIn("REPLACES", heading)
+        self.assertIn("t.policy.old", heading)
+        self.assertIn("-allow mine ...", shown)         # what goes
+        self.assertIn("+allow echo ...", shown)         # what comes
+        self.assertIn("ask   sudo ...", shown)          # and the whole new text
+
+    def test_declining_a_replacement_leaves_the_existing_policy_alone(self):
+        self.policy("allow mine ...\n")
+        self.answer = "no"
+        with self.assertRaises(Denied):
+            propose_policy(self.POLICY)
+        self.assertEqual((self.tmp / "t.policy").read_text(), "allow mine ...\n")
+        self.assertFalse((self.tmp / "t.policy.old").exists())
+
+    def test_a_new_policy_has_no_diff_and_no_backup(self):
+        self.answer = "once"
+        propose_policy(self.POLICY)
+        self.assertNotIn("what changes", self.shown[0])
+        self.assertNotIn("REPLACES", self.shown[1])
+        self.assertFalse((self.tmp / "t.policy.old").exists())
+
+    def test_an_invalid_policy_is_an_error_and_nobody_is_asked(self):
+        for bad in ("", "# only a comment\n", "permit ls\n", "allow ...\n", "allow ls\0\n", "allow x\n" * 100000):
+            with self.assertRaises(HostrunError, msg=bad[:20]):
+                propose_policy(bad)
+        self.assertEqual(self.asked, [])
+        self.assertFalse((self.tmp / "t.policy").exists())
+
+    def test_no_temporary_file_is_left_behind(self):
+        self.answer = "once"
+        propose_policy(self.POLICY)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.is_file()), ["t.policy"])
+
+    def test_not_in_a_jail_there_is_nobody_to_propose_to(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HOSTRUN_SOCKET")
+            with self.assertRaises(HostrunError):
+                propose_policy(self.POLICY)
+
+    def test_the_request_must_be_well_formed(self):
+        import json
+        import socket
+        for request in ({"v": 1, "op": "propose-policy"}, {"v": 1, "op": "propose-policy", "text": 5},
+                        {"v": 1, "op": "something-else"}, [1]):
+            conn = socket.socket(socket.AF_UNIX)
+            conn.connect(str(self.server.socket_path))
+            with conn, conn.makefile("rwb") as f:
+                f.write(json.dumps(request).encode() + b"\n")
+                f.flush()
+                self.assertIn("malformed", json.loads(f.readline())["error"], request)
+        self.assertEqual(self.asked, [])
+
+
+class Approvers(unittest.TestCase):
+    """The terminal approver, with /dev/tty faked."""
+
+    def ask(self, typed, shown, argv, heading=None):
+        import io
+
+        class Fake(io.StringIO):
+            written = ""
+
+            def write(self, text):
+                Fake.written += text
+                return len(text)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+        tty = Fake(typed)
+        with patch("builtins.open", lambda path, mode="r": tty):
+            from pip_vm_hostrun.server import tty_approver
+            return tty_approver(shown, argv, heading), Fake.written
+
+    def test_a_command_can_be_allowed_once_or_always(self):
+        self.assertEqual(self.ask("y\n", "echo hi", ["echo", "hi"])[0], "once")
+        self.assertEqual(self.ask("a\n", "echo hi", ["echo", "hi"])[0], "always")
+        self.assertEqual(self.ask("\n", "echo hi", ["echo", "hi"])[0], "no")
+
+    def test_a_policy_can_only_be_accepted_or_not_never_always(self):
+        answer, written = self.ask("a\n", "allow x\nask y", None, "the jail proposes this policy:")
+        self.assertEqual(answer, "no")
+        self.assertIn("the jail proposes this policy:", written)
+        self.assertIn("    allow x\n    ask y", written)
+        self.assertNotIn("always", written)
+        self.assertEqual(self.ask("y\n", "allow x", None, "h")[0], "once")
+
+    def test_the_command_approver_gets_the_heading_and_the_whole_text(self):
+        from pip_vm_hostrun.server import command_approver
+        with patch("pip_vm_hostrun.server.subprocess.run") as ran:
+            ran.return_value.returncode = 0
+            self.assertEqual(command_approver("my-approver --gui")("allow x", None, "the heading"), "once")
+            self.assertEqual(ran.call_args.args[0], ["my-approver", "--gui", "the heading\nallow x"])
+            self.assertEqual(command_approver("a")("echo hi", ["echo", "hi"]), "once")
+            self.assertEqual(ran.call_args.args[0], ["a", "echo hi"])
+            ran.return_value.returncode = 1
+            self.assertEqual(command_approver("a")("echo hi", ["echo", "hi"]), "no")
 
 
 class TerminalSharing(Roundtrip):
