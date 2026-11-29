@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import subprocess
@@ -304,6 +305,61 @@ class XephyrSetting(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class InfoCommand(XephyrSetting):
+    POLICY = "# rules\nallow podman ps\nask   sudo ...\n"
+
+    def info(self, *options):
+        """(exit status, what was printed, what was logged) of `pip-vm info ... tool`."""
+        with patch("builtins.print") as shown, patch("pipvm.cli.log") as logged:
+            status = cli.info(cli.parser().parse_args(["info", *options, "tool"]))
+        out = "".join(call.args[0] + call.kwargs.get("end", "\n") for call in shown.call_args_list)
+        return status, out, " ".join(call.args[0] for call in logged.call_args_list)
+
+    def write_policy(self, text):
+        path = cli.hostrun_policy_file("tool")
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+        return path
+
+    def test_the_policy_is_printed_exactly_and_its_path_is_logged(self):
+        path = self.write_policy(self.POLICY)
+        status, out, logged = self.info("--hostrun-policy")
+        self.assertEqual((status, out), (0, self.POLICY))
+        self.assertIn(str(path), logged)
+
+    def test_a_policy_without_a_final_newline_still_ends_one(self):
+        self.write_policy("allow podman ps")
+        self.assertEqual(self.info("--hostrun-policy")[1], "allow podman ps\n")
+
+    def test_no_policy_file_is_said_and_is_a_failure(self):
+        status, out, logged = self.info("--hostrun-policy")
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("no policy file", logged)
+        self.assertIn("refused", logged)
+
+    def test_it_says_when_hostrun_is_off_and_not_when_it_is_on(self):
+        self.write_policy(self.POLICY)
+        self.assertIn("hostrun is off", self.info("--hostrun-policy")[2])
+        cli.set_setting(cli.parser().parse_args(["set", "tool", "hostrun", "on"]))
+        self.assertNotIn("hostrun is off", self.info("--hostrun-policy")[2])
+
+    def test_the_summary_shows_the_settings_and_the_policy(self):
+        self.write_policy(self.POLICY)
+        status, out, _ = self.info()
+        self.assertEqual(status, 0)
+        self.assertIn("name\ttool", out)
+        self.assertIn("hostrun\toff", out)
+        self.assertIn(f"policy\t{cli.hostrun_policy_file('tool')} (2 rules)", out)
+
+    def test_the_summary_says_when_there_is_no_policy(self):
+        self.assertIn("(no file)", self.info()[1])
+
+    def test_an_app_that_is_not_installed(self):
+        with self.assertRaises(Error):
+            cli.info(cli.parser().parse_args(["info", "nothing"]))
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
 class NetSetting(XephyrSetting):
     def net_of_run(self, *options):
         """Whether the machine of a run was given the network."""
@@ -349,7 +405,8 @@ class HostrunSetting(XephyrSetting):
         import contextlib
 
         @contextlib.contextmanager
-        def server(name):
+        def server(name, ask_unknown=False):
+            self.asked_unknown = ask_unknown
             yield Path(f"/run/user/1/pip-vm-hostrun/{name}/hostrun.sock")
 
         with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
@@ -374,6 +431,45 @@ class HostrunSetting(XephyrSetting):
         cli.set_setting(cli.parser().parse_args(["set", "tool", "hostrun", "on"]))
         self.assertTrue(self.run_plain().kwargs["forwards"])
         self.assertEqual(self.run_plain("--no-hostrun").kwargs["forwards"], [])
+
+    def test_unknown_commands_are_refused_by_default(self):
+        self.run_plain("--hostrun")
+        self.assertFalse(self.asked_unknown)
+
+    def test_ask_unknown_turns_hostrun_on_for_that_run_only(self):
+        call = self.run_plain("--hostrun-ask-unknown")
+        self.assertTrue(self.asked_unknown)
+        self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
+        self.assertEqual(self.run_plain().kwargs["forwards"], [])      # nothing was saved
+        self.assertIsNone(self.app.setting("hostrun"))
+
+    def test_ask_unknown_contradicts_no_hostrun(self):
+        with self.assertRaises(Error):
+            self.run_plain("--no-hostrun", "--hostrun-ask-unknown")
+
+    def test_the_server_is_started_with_the_flag_only_when_asked(self):
+        socket = self.directory / "hostrun.sock"
+        socket.touch()
+        with patch("pipvm.cli.shutil.which", return_value="/bin/pip-vm-hostrun"), \
+             patch("pipvm.cli.hostrun_socket", return_value=socket), \
+             patch("pipvm.cli.subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = None
+            with cli.hostrun_server("tool", ask_unknown=True):
+                pass
+            self.assertEqual(popen.call_args.args[0], ["/bin/pip-vm-hostrun", "serve", "--quiet", "--ask-unknown", "tool"])
+            with cli.hostrun_server("tool"):
+                pass
+            self.assertEqual(popen.call_args.args[0], ["/bin/pip-vm-hostrun", "serve", "--quiet", "tool"])
+
+    def test_the_install_hint_says_how_a_policy_gets_made_or_where_it_is(self):
+        self.assertIn("pip-vm run --hostrun-ask-unknown tool", cli.hostrun_policy_hint("tool"))
+        self.assertIn("refused", cli.hostrun_policy_hint("tool"))
+        path = cli.hostrun_policy_file("tool")
+        path.parent.mkdir(parents=True)
+        path.write_text("allow true\n")
+        hint = cli.hostrun_policy_hint("tool")
+        self.assertIn(str(path), hint)
+        self.assertIn("pip-vm info tool --hostrun-policy", hint)
 
     def test_a_missing_hostrun_binary_is_explained(self):
         with patch("shutil.which", return_value=None), self.assertRaises(Error) as caught:
@@ -489,7 +585,7 @@ class ConfigDirectory(XephyrSetting):
         for ask in (lambda: cli.config_share(True, self.old_app), lambda: cli.xephyr_wanted(True, self.old_app)):
             with self.assertRaises(Error) as caught:
                 ask()
-            self.assertIn("pip-vm uninstall old && pip-vm install old-package", str(caught.exception))
+            self.assertIn("pip-vm reinstall old", str(caught.exception))
         self.assertFalse(cli.xephyr_wanted(False, self.old_app))     # opting out is always fine
 
     def test_revisions_are_read_from_the_image_name(self):
@@ -511,6 +607,111 @@ class ConfigDirectory(XephyrSetting):
     def test_the_guest_user_gets_the_hosts_uid_so_shared_files_are_readable(self):
         from pipvm import image
         self.assertIn("-u @UID@ pipvm", image.PROVISION)
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class MountCwd(XephyrSetting):
+    """The directory you run from, shared with the program at the same path. Reuses the setup of XephyrSetting."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.directory / "home"
+        self.project = self.home / "project"
+        self.project.mkdir(parents=True)
+        home = patch.dict(os.environ, {"HOME": str(self.home)})
+        home.start()
+        self.addCleanup(home.stop)
+        before = os.getcwd()
+        os.chdir(self.project)
+        self.addCleanup(os.chdir, before)
+
+    def set_mount(self, value, app="tool"):
+        cli.set_setting(cli.parser().parse_args(["set", app, "mount-cwd", value]))
+
+    def test_off_by_default(self):
+        self.assertIsNone(cli.cwd_share(None, self.app))
+
+    def test_the_flag_mounts_the_directory_at_the_same_path_read_only_or_read_write(self):
+        share = cli.cwd_share("ro", self.app)
+        self.assertEqual((share.host, share.mountpoint, share.readonly), (self.project, str(self.project), True))
+        self.assertFalse(cli.cwd_share("rw", self.app).readonly)
+
+    def test_the_saved_setting_is_used_and_the_flag_beats_it(self):
+        self.set_mount("rw")
+        self.assertFalse(cli.cwd_share(None, self.app).readonly)
+        self.assertTrue(cli.cwd_share("ro", self.app).readonly)
+        self.assertIsNone(cli.cwd_share("off", self.app))
+        self.set_mount("ro")
+        self.assertTrue(cli.cwd_share(None, self.app).readonly)
+
+    def test_off_and_default_forget_the_setting(self):
+        for value in ("off", "default"):
+            self.set_mount("rw")
+            self.set_mount(value)
+            self.assertIsNone(self.app.setting("mount-cwd"))
+            self.assertIsNone(cli.cwd_share(None, self.app))
+
+    def test_your_home_directory_and_everything_above_it_are_refused(self):
+        for directory in (self.home, self.home.parent, Path("/")):
+            with self.subTest(directory=str(directory)), self.assertRaisesRegex(Error, "refusing to mount"):
+                cli.cwd_share("ro", self.app, cwd=directory)
+        self.assertIsNotNone(cli.cwd_share("ro", self.app, cwd=self.project))
+
+    def test_an_app_on_an_old_image_cannot_have_it(self):
+        with self.assertRaisesRegex(Error, "older image"):
+            cli.cwd_share("ro", self.old_app)
+        self.set_mount("ro", "old")
+        self.assertIsNone(cli.cwd_share(None, self.old_app))      # a saved setting just does not apply
+
+    def test_the_install_flags_and_the_setting_values(self):
+        parse = cli.parser().parse_args
+        self.assertIsNone(parse(["install", "cowsay"]).mount_cwd)
+        self.assertEqual(parse(["install", "--mount-cwd", "cowsay"]).mount_cwd, "ro")    # does not eat the package
+        self.assertEqual(parse(["install", "--mount-cwd-rw", "cowsay"]).mount_cwd, "rw")
+        self.assertEqual(parse(["run", "--mount-cwd", "off", "tool"]).mount_cwd, "off")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(open(os.devnull, "w")):
+            parse(["run", "--mount-cwd", "sideways", "tool"])
+
+    def test_the_program_starts_in_the_directory_and_the_vm_gets_the_share(self):
+        self.set_mount("ro")
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, \
+             patch("pipvm.cli.run_with_display", return_value=0) as display:
+            cli.run(cli.parser().parse_args(["run", "tool", "--", "--help"]))
+        shares = machine.call_args.kwargs["shares"]
+        self.assertEqual([(s.host, s.readonly) for s in shares], [(self.project, True)])
+        argv = display.call_args.args[1]
+        self.assertEqual(argv[:2], ["sh", "-c"])
+        self.assertEqual(argv[3:], ["sh", str(self.project), "tool", "--help"])
+        self.assertNotIn(str(self.project), argv[2])      # the directory is an argument, never part of the script
+
+    def test_nothing_is_wrapped_or_mounted_when_it_is_off(self):
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, \
+             patch("pipvm.cli.run_with_display", return_value=0) as display:
+            cli.run(cli.parser().parse_args(["run", "tool"]))
+        self.assertEqual(machine.call_args.kwargs["shares"], [])
+        self.assertEqual(display.call_args.args[1], ["tool"])
+
+    def test_running_from_your_home_directory_is_refused_before_any_machine_starts(self):
+        self.set_mount("rw")
+        os.chdir(self.home)
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, self.assertRaisesRegex(Error, "refusing to mount"):
+            cli.run(cli.parser().parse_args(["run", "tool"]))
+        machine.assert_not_called()
+
+    def test_info_shows_it(self):
+        self.set_mount("rw")
+        with patch("builtins.print") as shown:
+            cli.info(cli.parser().parse_args(["info", "tool"]))
+        self.assertIn("mount-cwd\trw", [call.args[0] for call in shown.call_args_list])
+
+    def test_the_host_terminal_window_is_told_which_directory_to_start_in(self):
+        from pipvm import hostterm
+        command = hostterm.window_command(["pip-vm"], "t", None, cwd="/work/here")
+        self.assertIn("--working-directory=/work/here", command)
+        self.assertFalse([a for a in hostterm.window_command(["pip-vm"], "t") if "working-directory" in a])
 
 
 class CommandLine(unittest.TestCase):
@@ -591,6 +792,91 @@ class LocalProject(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class Reinstall(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.project = self.directory / "my-tool"
+        self.project.mkdir()
+        (self.project / "pyproject.toml").write_text("[project]\nname='my-tool'\n")
+        environment = {"XDG_DATA_HOME": str(self.directory / "data"), "XDG_CACHE_HOME": str(self.directory),
+                       "PIPVM_BIN_DIR": str(self.directory / "bin")}
+        self.base = self.directory / "alpine-3.24.1-pipvm-r5.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(self.base), "1M"], check=True)
+        self.patches = [patch.dict(os.environ, environment),
+                        patch("pipvm.cli.image.ensure_prepared", return_value=self.base),
+                        patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"),
+                        patch("pipvm.cli.log")]
+        for each in self.patches:
+            each.start()
+            self.addCleanup(each.stop)
+        machine = patch("pipvm.cli.Machine")
+        self.machine = machine.start()
+        self.addCleanup(machine.stop)
+        self.vm = self.machine.return_value.__enter__.return_value
+        self.vm.run.return_value = 0
+        self.vm.output.return_value = "my-tool\n"
+
+    def run_cli(self, *argv):
+        return cli.main_args(cli.parser().parse_args(argv)) if hasattr(cli, "main_args") else \
+            {"install": cli.install, "reinstall": cli.reinstall}[argv[0]](cli.parser().parse_args(argv))
+
+    def test_the_install_remembers_memory_and_cpus(self):
+        self.run_cli("install", "--memory", "2G", "--cpus", "4", str(self.project))
+        self.assertEqual(apps.get("my-tool").info()["memory"], "2G")
+        self.assertEqual(apps.get("my-tool").info()["cpus"], 4)
+
+    def test_reinstall_keeps_the_settings_and_the_sizes_and_builds_a_new_disk(self):
+        self.run_cli("install", "--allow-net", "--memory", "2G", "--cpus", "4", str(self.project))
+        app = apps.get("my-tool")
+        app.set_setting("xephyr", False)
+        app.set_setting("transport", "serial")
+        old_disk_stamp = app.info()["installed"]
+        self.machine.reset_mock()
+        self.run_cli("reinstall", "my-tool")
+        again = apps.get("my-tool")
+        self.assertEqual(again.spec(), str(self.project.resolve()))        # the same package
+        self.assertEqual(again.info().get("settings"), {"net": True, "xephyr": False, "transport": "serial"})
+        self.assertGreater(again.info()["installed"], old_disk_stamp)       # really built again
+        self.assertEqual(self.machine.call_args.kwargs["memory"], "2G")
+        self.assertEqual(self.machine.call_args.kwargs["cpus"], 4)
+        self.assertEqual(again.exes(), ["my-tool"])
+        self.assertTrue((self.directory / "bin" / "my-tool").exists())
+        self.assertFalse((self.directory / "data" / "pipvm" / "replaced" / "my-tool").exists())   # tidied up
+
+    def test_sizes_can_be_changed_when_reinstalling(self):
+        self.run_cli("install", str(self.project))
+        self.machine.reset_mock()
+        self.run_cli("reinstall", "--memory", "3G", "my-tool")
+        self.assertEqual(self.machine.call_args.kwargs["memory"], "3G")
+        self.assertEqual(apps.get("my-tool").info()["memory"], "3G")
+
+    def test_a_failed_reinstall_puts_the_old_app_back(self):
+        self.run_cli("install", "--allow-net", str(self.project))
+        before = apps.get("my-tool").info()
+        self.vm.run.return_value = 1                                        # pipx fails
+        with self.assertRaises(Error):
+            self.run_cli("reinstall", "my-tool")
+        app = apps.get("my-tool")
+        self.assertEqual(app.info(), before)                                 # settings, exes and all
+        self.assertTrue((self.directory / "bin" / "my-tool").exists())      # the command still works
+        self.assertFalse((self.directory / "data" / "pipvm" / "replaced" / "my-tool").exists())
+
+    def test_reinstalling_something_that_is_not_installed_is_an_error(self):
+        with self.assertRaises(Error):
+            self.run_cli("reinstall", "nothing")
+
+    def test_a_command_the_package_no_longer_has_is_removed(self):
+        self.vm.output.return_value = "my-tool\nold-extra\n"
+        self.run_cli("install", str(self.project))
+        self.assertTrue((self.directory / "bin" / "old-extra").exists())
+        self.vm.output.return_value = "my-tool\n"
+        self.run_cli("reinstall", "my-tool")
+        self.assertFalse((self.directory / "bin" / "old-extra").exists())
+        self.assertTrue((self.directory / "bin" / "my-tool").exists())
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
 class VmEmulator(unittest.TestCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp())
@@ -650,7 +936,7 @@ class VmEmulator(unittest.TestCase):
         app.set_setting("vm-emulator", True)
         with patch("pipvm.cli.log") as said:
             self.assertFalse(cli.vm_emulator_wanted(app))
-        self.assertIn("pip-vm install old", said.call_args.args[0])         # it says how to get the feature
+        self.assertIn("pip-vm reinstall old", said.call_args.args[0])         # it says how to get the feature
         display, _ = self.run_app(app)
         self.assertEqual(display.call_args.args[1], ["old", "-x"])
 

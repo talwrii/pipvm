@@ -12,8 +12,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import apps, dbus, hostterm, image, projects
+from . import apps, dbus, hostterm, image, podman, projects
 from .util import Error, debug, log, set_debug
+from .x11_filter import launch as x11_launch
 from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, TRANSPORTS, Machine, Share
 from .xephyr_run import cli as xephyr
 from .xephyr_run import lazy
@@ -26,12 +27,22 @@ SETTINGS = {
     "host-emulator": "run the program in a window of a shared LXTerminal on your side, the VM running only the program (default: off)",
     "net": "let the program use the network on every run, without --net (default: off)",
     "hostrun": "let the program ask the host to run commands you allow, through pip-vm-hostrun (default: off)",
+    "mount-cwd": "mount the directory you run the program from into the VM, at the same path, and start the "
+                 "program there: ro (read-only), rw (read-write) or off. Never your home directory or a directory "
+                 "above it (default: off)",
+    "x11": "podman apps only: show the program's windows on your display through the X11 filter. own-only: it may "
+           "use only its own windows (no screenshots, no keys, no clipboard). Add what it may also do, joined by +: "
+           "geometry (read the position and size of other windows), clipboard (read what you copied), primary (read "
+           "what you highlighted), for example geometry+clipboard. off (default). A VM app uses xephyr instead",
     "transport": "how pip-vm reaches the VM: net (ssh through a port on 127.0.0.1 forwarded to the guest) or "
                  "serial (ssh over a serial port that is a socket file; no port, and the guest needs no network "
                  "to be reached) (default: net)",
 }
 VALUES = {"on": True, "off": False, "default": None}
 TRANSPORT_VALUES = {**{name: name for name in TRANSPORTS}, "default": None}
+MOUNT_VALUES = {"ro": "ro", "rw": "rw", "off": None, "default": None}   # off and default both forget the setting
+X11_VALUES = {**{mode: mode for mode in x11_launch.MODES}, "off": None, "default": None}
+CONTAINER_X_SOCKET = "/tmp/.X11-unix/X0"    # where the filter's socket appears in a container, as DISPLAY=:0
 
 
 SOURCE_MOUNT = "/mnt/pipvm-src"   # where a local project directory is shared into the VM, read-only
@@ -49,6 +60,12 @@ def local_source(spec):
 
 
 def install(args):
+    if getattr(args, "podman", False):
+        return install_podman(args)
+    if getattr(args, "x11", None):
+        raise Error("--x11 is for podman apps (use --podman); a VM app shows its windows through Xephyr")
+    if getattr(args, "build", None) or getattr(args, "build_net", False):
+        raise Error("--build and --build-net are for podman apps (use --podman)")
     if args.host_emulator and args.vm_emulator:
         raise Error("--host-emulator and --vm-emulator are two ways of showing a terminal: pick one")
     source = local_source(args.package)
@@ -58,6 +75,7 @@ def install(args):
     base = image.ensure_prepared()
     key = image.ensure_key()
     app = apps.create(name, base, spec)
+    app.update(memory=args.memory, cpus=args.cpus)   # remembered for `reinstall`
     try:
         log(f"installing {spec} into a new VM disk for {name}")
         # A local project is shared into the VM read-only, copied to a scratch directory there, and built and
@@ -85,6 +103,12 @@ def install(args):
         app.set_setting("hostrun", True)
         log(f"{name} may ask the host to run commands your policy allows "
             f"(change it with: pip-vm set {name} hostrun off)")
+        log(hostrun_policy_hint(name))
+    if args.mount_cwd:
+        app.set_setting("mount-cwd", args.mount_cwd)
+        log(f"{name} will get the directory you run it from, mounted "
+            f"{'read-write' if args.mount_cwd == 'rw' else 'read-only'} "
+            f"(change it with: pip-vm set {name} mount-cwd ro|rw|off)")
     if args.host_emulator:
         app.set_setting("host-emulator", True)
         log(f"{name} will run in a window of a shared LXTerminal on your side "
@@ -101,13 +125,63 @@ def install(args):
     return 0
 
 
+def install_podman(args):
+    """Install into a container image instead of a VM disk (see pipvm.podman)."""
+    for flag, text in ((args.hostrun, "--hostrun"), (args.host_emulator, "--host-emulator"),
+                       (args.vm_emulator, "--vm-emulator")):
+        if flag:
+            raise Error(f"{text} needs a VM; it cannot be used with --podman")
+    source = local_source(args.package)
+    spec = str(source) if source else args.package
+    name = apps.check_name(args.name or (re.sub(r"[-_.]+", "-", source.name).lower() if source
+                                         else apps.default_name(args.package)))
+    base = getattr(args, "base", None) or podman.DEFAULT_BASE
+    commands = list(getattr(args, "build", None) or [])
+    if any(not command.strip() for command in commands):
+        raise Error("--build needs a shell command")
+    gui = bool(getattr(args, "x11", None))         # a program that shows windows gets Tk (see podman.DEBIAN_BASE)
+    app = apps.create_podman(name, spec, base)
+    app.update(memory=args.memory, cpus=args.cpus, gui=gui)   # remembered for `reinstall`
+    if commands:
+        app.update(build=commands, build_net=bool(args.build_net))
+    try:
+        log(f"building a container image for {spec} on {base} (the build has the network; runs do not)")
+        exes = podman.build(name, base, spec, source, gui=gui, setup_commands=commands,
+                            setup_net=bool(getattr(args, "build_net", False)))
+        written, skipped = apps.write_shims(app, exes)
+    except BaseException:
+        app.remove()
+        raise
+    if args.allow_net:
+        app.set_setting("net", True)
+        log(f"{name} may use the network (change it with: pip-vm set {name} net off)")
+    if args.mount_cwd:
+        app.set_setting("mount-cwd", args.mount_cwd)
+        log(f"{name} will get the directory you run it from, mounted "
+            f"{'read-write' if args.mount_cwd == 'rw' else 'read-only'} "
+            f"(change it with: pip-vm set {name} mount-cwd ro|rw|off)")
+    if getattr(args, "x11", None):
+        app.set_setting("x11", args.x11)
+        log(f"{name} will show its windows through the X11 filter, {args.x11} "
+            f"(change it with: pip-vm set {name} x11 own-only|geometry|off)")
+    log(f"installed {name} (podman): " + (", ".join(written) if written else "no commands"))
+    for exe in skipped:
+        log(f"not creating {apps.bin_dir() / exe}: something else is already there. "
+            f"Run it with: pip-vm run --exe {exe} {name}")
+    if written and str(apps.bin_dir()) not in os.environ.get("PATH", "").split(os.pathsep):
+        log(f"{apps.bin_dir()} is not on your PATH")
+    return 0
+
+
 def supports(app, minimum):
     """Whether the image the app was made on is new enough (image.DISPLAY_REVISION, image.SHARE_REVISION)."""
+    if app.backend == "podman":
+        return True      # a container image has no VM image revision
     return image.base_revision(app.info().get("base", "")) >= minimum
 
 
 def reinstall_hint(app):
-    return f"pip-vm uninstall {app.name} && pip-vm install {app.spec()}"
+    return f"pip-vm reinstall {app.name}"
 
 
 def feature_wanted(setting, flag, app, minimum, what):
@@ -139,19 +213,21 @@ def hostrun_socket(name):
 
 
 @contextlib.contextmanager
-def hostrun_server(name):
+def hostrun_server(name, ask_unknown=False):
     """Run `pip-vm-hostrun serve NAME` for the length of one run and yield its socket.
 
     It shares your terminal on purpose: its approval questions appear here. The socket is forwarded
     into the VM over ssh, so the program asks through it, and the policy (kept on the host, in
-    ~/.config/pip-vm/hostrun/NAME.policy) decides what runs.
+    ~/.config/pip-vm/hostrun/NAME.policy) decides what runs. A command no rule matches is refused, unless
+    ask_unknown: then it is asked about, and the program may propose a policy.
     """
     binary = shutil.which("pip-vm-hostrun")
     if not binary:
         raise Error("this app uses hostrun, which needs `pip-vm-hostrun` on the host: "
                     "pipx install <pipvm checkout>/hostrun")
     socket_path = hostrun_socket(name)
-    proc = subprocess.Popen([binary, "serve", "--quiet", name])
+    options = ["--ask-unknown"] if ask_unknown else []
+    proc = subprocess.Popen([binary, "serve", "--quiet", *options, name])
     try:
         for _ in range(100):
             if socket_path.exists():
@@ -271,6 +347,31 @@ def config_share(flag, app):
     return Share(host, "config", f"{GUEST_HOME}/.config/{app.name}")
 
 
+def cwd_share(flag, app, cwd=None):
+    """The directory you run the program from, shared with it at the same path: read-only for "ro", read-write
+    for "rw". This run's --mount-cwd wins, then the app's saved setting; None for "off" or nothing saved.
+    Your home directory, and any directory above it (/ included), are refused: they would hand over your keys."""
+    mode = flag if flag is not None else app.setting("mount-cwd")
+    if mode in (None, "off"):
+        return None
+    if not supports(app, image.SHARE_REVISION):
+        if flag:
+            raise Error(f"{app.name} was installed on an older image that cannot be given your files; "
+                        f"reinstall it: {reinstall_hint(app)}")
+        return None
+    directory = (cwd or Path.cwd()).resolve()
+    home = Path.home().resolve()
+    if directory == home or directory in home.parents:
+        raise Error(f"refusing to mount {directory}: it is your home directory or contains it, so the program "
+                    f"could read everything in it. Run it from a project directory, or use --mount-cwd off")
+    return Share(directory, "cwd", str(directory), readonly=mode != "rw")
+
+
+def start_in(directory, argv):
+    """argv, run from `directory` in the VM (the directory is passed as an argument, never put in the script)."""
+    return ["sh", "-c", 'cd "$1" 2>/dev/null || cd; shift; exec "$@"', "sh", directory, *argv]
+
+
 def run_with_display(machine, argv, title, tty=False, forwards=(), env=None):
     """Run the command with an X display forwarded into the VM from a Xephyr that is started only when
     the program first connects to X. A program that never uses X never causes a window."""
@@ -296,12 +397,19 @@ def run(args):
     dbus_names = dbus.validate_names(args.dbus)   # before anything is started
     command = args.args[1:] if args.args[:1] == ["--"] else args.args
     argv = [args.exe or app.name, *command] if not args.shell else []
+    if app.backend == "podman":
+        return run_podman(args, app, argv)
     choice = emulator_choice(args, app)
+    here = cwd_share(args.mount_cwd, app)    # before anything starts: it may refuse
     if choice == "host" and not args.in_terminal:
         if not sys.stdin.isatty():
             log("this app runs in a terminal window, so standard input is not passed to it")
-        hostterm.open_window(hostterm.inner_command(sys.argv[1:]), f"pip-vm: {app.name}")
+        hostterm.open_window(hostterm.inner_command(sys.argv[1:]), f"pip-vm: {app.name}", cwd=os.getcwd())
         return 0
+    if here:
+        log(f"mounting {here.host} {'read-only' if here.readonly else 'read-write'} in the VM")
+        if argv:
+            argv = start_in(here.mountpoint, argv)
     key = image.ensure_key()
     if image.base_revision(app.info().get("base", "")) < image.REVISION:
         log(f"{app.name} was installed on an older image, so it may lack windows or your ~/.config/{app.name}. "
@@ -318,14 +426,18 @@ def run(args):
     transport = transport_wanted(args.transport, app)
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
         forwards, env = [], {}
-        if hostrun_wanted(args.hostrun, app):   # the host's hostrun socket, forwarded into the VM
-            forwards.append((HOSTRUN_GUEST_SOCKET, str(stack.enter_context(hostrun_server(app.name)))))
+        if args.hostrun_ask_unknown and args.hostrun is False:
+            raise Error("--hostrun-ask-unknown and --no-hostrun contradict each other")
+        # --hostrun-ask-unknown implies hostrun: the host's hostrun socket, forwarded into the VM
+        if hostrun_wanted(True if args.hostrun_ask_unknown else args.hostrun, app):
+            server = hostrun_server(app.name, ask_unknown=args.hostrun_ask_unknown)
+            forwards.append((HOSTRUN_GUEST_SOCKET, str(stack.enter_context(server))))
             env["HOSTRUN_SOCKET"] = HOSTRUN_GUEST_SOCKET
         if dbus_names:   # a filtered proxy of the host's session bus: only these services
             forwards.append((dbus.GUEST_SOCKET, str(stack.enter_context(dbus.dbus_proxy(dbus_names)))))
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus.GUEST_SOCKET}"
         with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
-                     cpus=args.cpus, shares=[config] if config else [],
+                     cpus=args.cpus, shares=[s for s in (config, here) if s],
                      transport=transport, boot=direct_boot(args.direct_boot, app, transport)) as machine:
             machine.wait_ready()
             machine.mount_shares()
@@ -341,6 +453,34 @@ def run(args):
             if xephyr_wanted(args.xephyr, app):
                 return run_with_display(machine, argv, app.name, tty=args.shell, forwards=forwards, env=env)
             return machine.run(argv, user=GUEST_USER, tty=args.shell, env=env, forwards=forwards)
+
+
+def run_podman(args, app, argv):
+    """Run in a fresh container (the podman backend), under the same jail rules as a VM run: no network unless
+    allowed, a read-only root, and only your ~/.config/<app> and (with mount-cwd) the current directory shared."""
+    unsupported = [flag for flag in ("--dbus", "--hostrun", "--hostrun-ask-unknown", "--xephyr", "--vm-emulator",
+                                     "--host-emulator", "--transport")
+                   if getattr(args, flag[2:].replace("-", "_"), None)]
+    if unsupported:
+        raise Error(f"{', '.join(unsupported)} needs a VM, and {app.name} is a podman app")
+    mounts = [share for share in (config_share(args.config, app), cwd_share(args.mount_cwd, app)) if share]
+    here = [share for share in mounts if share.tag == "cwd"]
+    if here:
+        log(f"mounting {here[0].host} {'read-only' if here[0].readonly else 'read-write'} in the container")
+    mode = args.x11 if args.x11 is not None else app.setting("x11")
+    with contextlib.ExitStack() as stack:
+        env = {}
+        if mode in x11_launch.MODES:
+            log_path = app.directory / "x11.log"
+            socket_path = stack.enter_context(x11_launch.filter_running(mode, log_path))
+            mounts.append(Share(socket_path, "x11", CONTAINER_X_SOCKET))     # the only way to the display
+            env["DISPLAY"] = ":0"
+            log(f"windows go through the X11 filter ({mode}); what it refuses is logged in {log_path}")
+        command = podman.run_command(app.name, argv or ["sh"], net=net_wanted(args.net, app), memory=args.memory,
+                                     cpus=args.cpus, mounts=mounts, workdir=here[0].mountpoint if here else None,
+                                     tty=sys.stdin.isatty() and sys.stdout.isatty(), env=env)
+        debug(f"run {app.name}: {shlex.join(command)}")
+        return subprocess.run(command).returncode
 
 
 def parse_share(text):
@@ -427,11 +567,76 @@ def set_setting(args):
     app = apps.get(args.name)
     if args.setting not in SETTINGS:
         raise Error(f"unknown setting {args.setting!r}; the settings are: " + ", ".join(SETTINGS))
-    values = TRANSPORT_VALUES if args.setting == "transport" else VALUES
+    if args.setting == "x11" and app.backend != "podman":
+        raise Error(f"x11 is for podman apps; {app.name} is a VM app and shows its windows through Xephyr "
+                    f"(pip-vm set {app.name} xephyr on)")
+    if app.backend == "podman" and args.setting in podman.UNSUPPORTED_SETTINGS:
+        raise Error(f"{args.setting} needs a VM, and {app.name} is a podman app")
+    values = {"transport": TRANSPORT_VALUES, "mount-cwd": MOUNT_VALUES, "x11": X11_VALUES}.get(args.setting, VALUES)
     if args.value not in values:
         raise Error(f"{args.setting} can be: " + ", ".join(values))
     app.set_setting(args.setting, values[args.value])
     log(f"{app.name}: {args.setting} is now {args.value}")
+    if args.setting == "x11" and values[args.value] and not app.info().get("gui"):
+        log(f"{app.name} was installed without Tk, which a program with windows needs: "
+            f"{reinstall_hint(app)} puts it in")
+    return 0
+
+
+def hostrun_policy_hint(name):
+    """What to tell someone whose app uses hostrun: where the policy is, and how one gets made."""
+    path = hostrun_policy_file(name)
+    if path.exists():
+        return f"its policy is {path} (read it: pip-vm info {name} --hostrun-policy)"
+    return (f"it has no policy yet ({path}), so every command it asks for is refused. If the app can create "
+            f"one, run that command with: pip-vm run --hostrun-ask-unknown {name} ...")
+
+
+def hostrun_policy_file(name):
+    """Where the policy of an app's hostrun server lives on the host (the same path pip-vm-hostrun uses)."""
+    return apps.host_config_directory() / "pip-vm" / "hostrun" / f"{name}.policy"
+
+
+def policy_rule_count(text):
+    return sum(1 for line in text.splitlines() if line.split()[:1] and line.split()[0] in ("allow", "ask", "deny"))
+
+
+def read_policy(path):
+    """The policy file's text, or None if there is none."""
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Error(f"cannot read {path}: {error.strerror}")
+
+
+def info(args):
+    """Describe an installed app. With --hostrun-policy, print the policy that decides what its jail
+    may run on the host: the file itself, on standard output, so it can be read or saved as it is."""
+    app = apps.get(args.name)
+    path = hostrun_policy_file(app.name)
+    text = read_policy(path)
+    if args.hostrun_policy:
+        if not hostrun_wanted(None, app):
+            log(f"hostrun is off for {app.name}, so its program cannot ask the host to run anything "
+                f"(pip-vm set {app.name} hostrun on)")
+        if text is None:
+            log(f"no policy file at {path}: every command the program asks for is refused "
+                f"(pip-vm run --hostrun-ask-unknown {app.name} ... asks about them instead)")
+            return 1
+        log(f"policy for {app.name}: {path}")
+        print(text, end="" if text.endswith("\n") else "\n")
+        return 0
+    print(f"name\t{app.name}")
+    print(f"from\t{app.spec()}")
+    print(f"commands\t{' '.join(app.exes())}")
+    print(f"backend\t{app.backend}")
+    print(f"net\t{'on' if net_wanted(None, app) else 'off'}")
+    print(f"hostrun\t{'on' if hostrun_wanted(None, app) else 'off'}")
+    print(f"mount-cwd\t{app.setting('mount-cwd') or 'off'}")
+    print(f"x11\t{app.setting('x11') or 'off'}")
+    print(f"policy\t{path} ({'no file' if text is None else str(policy_rule_count(text)) + ' rules'})")
     return 0
 
 
@@ -445,7 +650,49 @@ def list_apps(args):
 
 
 def uninstall(args):
-    apps.get(args.name).remove()
+    app = apps.get(args.name)
+    backend = app.backend
+    app.remove()
+    if backend == "podman":
+        podman.remove_image(app.name)
+    return 0
+
+
+def reinstall(args):
+    """Install an app again from the same package, under the same name, with its saved settings (network,
+    hostrun, emulators, ...) and the memory and CPUs it was installed with. The old copy is kept until the new
+    one is built, and put back if building fails."""
+    old = apps.get(args.name)
+    info = old.info()
+    saved_settings = dict(info.get("settings", {}))
+    old_exes, old_bin = list(old.exes()), info.get("bin_dir")
+    spent = apps.apps_dir().parent / "replaced"
+    backup = spent / args.name
+    spent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(backup, ignore_errors=True)
+    shutil.move(old.directory, backup)
+    try:
+        install(argparse.Namespace(
+            package=info.get("spec", args.name), name=args.name, allow_net=False, hostrun=False,
+            host_emulator=False, vm_emulator=False, mount_cwd=None, podman=info.get("backend") == "podman",
+            base=info.get("base_image"), x11=saved_settings.get("x11"), build=info.get("build"),
+            build_net=info.get("build_net", False), memory=args.memory or info.get("memory", "1G"),
+            cpus=args.cpus or info.get("cpus", 2)))
+    except BaseException:
+        shutil.rmtree(old.directory, ignore_errors=True)
+        shutil.move(backup, old.directory)
+        apps.write_shims(old, old_exes, Path(old_bin) if old_bin else None)   # in case a failed install took them
+        log(f"{args.name} was not reinstalled; the old copy is back")
+        raise
+    new = apps.get(args.name)
+    new.update(settings=saved_settings)
+    for exe in set(old_exes) - set(new.exes()):          # commands the package no longer has
+        path = Path(old_bin or apps.bin_dir()) / exe
+        if apps.EXE.fullmatch(exe) and apps._ours(path, args.name):
+            path.unlink()
+    shutil.rmtree(backup, ignore_errors=True)
+    log(f"reinstalled {args.name}, keeping its settings: "
+        + (", ".join(f"{k}={v}" for k, v in sorted(saved_settings.items())) or "none"))
     return 0
 
 
@@ -471,6 +718,36 @@ def parser():
     installer.add_argument("--hostrun", action="store_true",
                            help="Let the app ask the host to run commands your policy allows (needs pip-vm-hostrun "
                                 "on the host). Remembered. Change it later with `pip-vm set NAME hostrun on|off`")
+    installer.add_argument("--podman", action="store_true",
+                           help="Install into a podman container image instead of a VM disk, and run the app in a "
+                                "fresh locked-down container each time (no network unless allowed, a read-only root, "
+                                "no capabilities). Much faster to start than a VM; no windows, terminal emulators, "
+                                "hostrun or D-Bus. Remembered")
+    installer.add_argument("--base", metavar="IMAGE", default=None,
+                           help="With --podman: the image to build on, which needs python3 with venv "
+                                f"(default: {podman.DEFAULT_BASE}). Use it to bring other tools into the jail")
+    installer.add_argument("--mount-cwd", dest="mount_cwd", action="store_const", const="ro", default=None,
+                           help="Each time the app runs, mount the directory you run it from into the VM, read-only, "
+                                "at the same path, and start the program there. Your home directory and above are "
+                                "refused. Remembered. Change it later with `pip-vm set NAME mount-cwd ro|rw|off`")
+    installer.add_argument("--mount-cwd-rw", dest="mount_cwd", action="store_const", const="rw",
+                           help="Like --mount-cwd, but read-write: the program can change your files there")
+    installer.add_argument("--x11", choices=x11_launch.MODES, default=None, metavar="MODE",
+                           help="With --podman: show the app's windows on your display through the X11 filter. "
+                                "own-only: it may use only its own windows, and cannot read keys or the clipboard. "
+                                "Add what it may also do, joined by +: geometry (read other windows' positions and "
+                                "sizes), clipboard (read what you copied), primary (read what you highlighted); one "
+                                f"of: {', '.join(x11_launch.MODES)}. Remembered. Change it later with "
+                                "`pip-vm set NAME x11 MODE|off`")
+    installer.add_argument("--build", metavar="COMMAND", action="append", default=[],
+                           help="With --podman: a shell command to run as root in the image while it is built, "
+                                "before the package is installed, for example "
+                                "'apt-get update && apt-get install -y nodejs npm && npm install -g SOMETHING'. "
+                                "Repeat it for several, run in order. It gets no network unless you also give "
+                                "--build-net. Remembered, so `reinstall` runs it again")
+    installer.add_argument("--build-net", action="store_true",
+                           help="With --build: give the commands the network while they run. (Installing the "
+                                "package itself always has the network.)")
     installer.add_argument("--host-emulator", action="store_true",
                            help="Run this app in a window of a shared LXTerminal on your side (the VM runs only the "
                                 "program, over ssh). Remembered. Change it later with `pip-vm set NAME host-emulator on|off`")
@@ -492,10 +769,22 @@ def parser():
     runner.add_argument("--direct-boot", action=argparse.BooleanOptionalAction, default=None,
                         help="Start the kernel directly, skipping the bootloader (and OpenRC, on a new enough image), "
                              "which is much faster. The default is on for --transport serial, off otherwise")
+    runner.add_argument("--mount-cwd", choices=["ro", "rw", "off"], default=None,
+                        help="Mount the directory you run this from into the VM at the same path (read-only, "
+                             "read-write, or not at all) and start the program there. Without this, the app's saved "
+                             "setting is used (see `pip-vm set`, `install --mount-cwd`), and then the default: off")
+    runner.add_argument("--x11", choices=["off", *x11_launch.MODES], default=None, metavar="MODE",
+                        help="Podman apps: show the program's windows through the X11 filter, or not (off). One of: "
+                             f"off, {', '.join(x11_launch.MODES)} (see `pip-vm install --x11`). Without this, the "
+                             "app's saved setting is used (see `pip-vm set`), and then the default: off")
     runner.add_argument("--hostrun", action=argparse.BooleanOptionalAction, default=None,
                         help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
                              "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "
                              "setting is used (see `pip-vm set`), and then the default: off")
+    runner.add_argument("--hostrun-ask-unknown", action="store_true",
+                        help="This run only: ask you about a command no policy rule matches (they are refused "
+                             "otherwise), and let the program propose a policy, which is shown to you whole. "
+                             "Implies --hostrun")
     runner.add_argument("--dbus", metavar="SERVICE", action="append", default=[],
                         help="This run only: let the program call this host session D-Bus service, through a "
                              "filtering proxy (repeat for more services; needs xdg-dbus-proxy)")
@@ -543,12 +832,26 @@ def parser():
     executor.add_argument("args", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
 
     sub.add_parser("list", help="List installed apps")
+    describer = sub.add_parser("info", help="Describe an installed app")
+    describer.add_argument("name")
+    describer.add_argument("--hostrun-policy", action="store_true",
+                           help="print the policy that decides which commands its program may run on the host")
     setter = sub.add_parser("set", help="Change an app's saved setting, which runs without a flag use",
                             description="Settings: " + "; ".join(f"{key}: {text}" for key, text in SETTINGS.items()))
     setter.add_argument("name")
     setter.add_argument("setting", choices=sorted(SETTINGS))
-    setter.add_argument("value", choices=sorted({*VALUES, *TRANSPORT_VALUES}),
-                        help="on, off or default (forget the saved value); for transport: net, serial or default")
+    setter.add_argument("value", choices=sorted({*VALUES, *TRANSPORT_VALUES, *MOUNT_VALUES, *X11_VALUES}),
+                        help="on, off or default (forget the saved value); for transport: net, serial or default; "
+                             "for mount-cwd: ro, rw or off; for x11: off or a mode such as own-only or "
+                             "geometry+clipboard (see `install --x11`)")
+    reinstaller = sub.add_parser(
+        "reinstall", help="Install an app again from its original package, keeping its settings",
+        description="Build the app's disk again from the package it was installed from, with the same name and "
+                    "saved settings (network, hostrun, emulators, ...) and the memory and CPUs it was installed "
+                    "with. The old copy is kept until the new one works.")
+    reinstaller.add_argument("name")
+    reinstaller.add_argument("--memory", help="Guest memory (default: what it was installed with)")
+    reinstaller.add_argument("--cpus", type=int, help="Guest CPUs (default: what it was installed with)")
     remover = sub.add_parser("uninstall", help="Delete an app and its disk")
     remover.add_argument("name")
     return p
@@ -559,8 +862,8 @@ def main():
     if args.debug:
         set_debug(True)
     try:
-        return {"install": install, "run": run, "exec": exec_run, "list": list_apps, "set": set_setting,
-                "uninstall": uninstall}[args.action](args)
+        return {"install": install, "run": run, "exec": exec_run, "list": list_apps, "info": info, "set": set_setting,
+                "uninstall": uninstall, "reinstall": reinstall}[args.action](args)
     except Error as error:
         print(f"pip-vm: {error}", file=sys.stderr)
         return 1

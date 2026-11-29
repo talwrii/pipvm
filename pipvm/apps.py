@@ -56,8 +56,13 @@ class App:
     def logs(self):
         return self.directory / "logs"
 
+    @property
+    def backend(self):
+        """"vm" (a disk on the prepared image) or "podman" (a container image)."""
+        return self.info().get("backend", "vm")
+
     def exists(self):
-        return self.disk.exists()
+        return self.disk.exists() or self.backend == "podman"
 
     def info(self):
         try:
@@ -154,6 +159,17 @@ def create(name, base, spec, root=None):
     return app
 
 
+def create_podman(name, spec, base_image, root=None):
+    """A new app that is a container image (built by pipvm.podman), not a disk."""
+    app = App(name, root)
+    if app.directory.exists():
+        raise Error(f"{name} is already installed; uninstall it first or pick another --name")
+    app.directory.mkdir(parents=True)
+    app.meta.write_text(json.dumps({"spec": spec, "backend": "podman", "base_image": base_image,
+                                    "installed": time.time()}))
+    return app
+
+
 def get(name, root=None):
     app = App(name, root)
     if not app.exists():
@@ -166,4 +182,4 @@ def installed(root=None):
     if not root.is_dir():
         return []
     return [App(path.name, root) for path in sorted(root.iterdir())
-            if NAME.fullmatch(path.name) and (path / "disk.qcow2").exists()]
+            if NAME.fullmatch(path.name) and App(path.name, root).exists()]

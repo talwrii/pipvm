@@ -67,14 +67,16 @@ def inner_command(argv):
     return [sys.executable, "-m", "pipvm", "run", "--in-terminal", *argv[1:]]
 
 
-def window_command(inner, title, real_config_home=None):
+def window_command(inner, title, real_config_home=None, cwd=None):
     """The lxterminal command line for one window. The shared server has pipvm's own XDG_CONFIG_HOME, so the
-    program in the window is given back yours (or has it unset): it must still find ~/.config/<app>."""
+    program in the window is given back yours (or has it unset): it must still find ~/.config/<app>. The shared
+    server does not start in your directory, so the window is told which one to use."""
     restore = ["env", f"XDG_CONFIG_HOME={real_config_home}"] if real_config_home else ["env", "-u", "XDG_CONFIG_HOME"]
-    return ["lxterminal", "--title", title, "-e", "sh", "-c", HOLD, "sh", *restore, *inner]
+    where = [f"--working-directory={cwd}"] if cwd else []
+    return ["lxterminal", "--title", title, *where, "-e", "sh", "-c", HOLD, "sh", *restore, *inner]
 
 
-def open_window(inner, title):
+def open_window(inner, title, cwd=None):
     """Open a window running `inner`, and return at once: the program's exit status is not available here."""
     if not shutil.which("lxterminal"):
         raise Error("lxterminal is not installed (on Debian or Ubuntu: sudo apt install lxterminal)")
@@ -83,6 +85,6 @@ def open_window(inner, title):
         raise Error("there is no DISPLAY, so a terminal window cannot be opened")
     environment = dict(os.environ, DISPLAY=dedicated_display(display), XDG_CONFIG_HOME=str(ensure_config()),
                        NO_AT_BRIDGE="1")
-    command = window_command(inner, title, os.environ.get("XDG_CONFIG_HOME"))
+    command = window_command(inner, title, os.environ.get("XDG_CONFIG_HOME"), cwd)
     subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
