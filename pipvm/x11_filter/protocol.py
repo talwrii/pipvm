@@ -162,6 +162,23 @@ def make_no_extension_reply(wire, seq):
     return bytes([1, 0]) + wire.pack16(seq) + wire.pack32(0) + bytes(24)
 
 
+def extension_names(reply):
+    """The extension names in a ListExtensions reply (LISTofSTR: a length byte, then that many bytes)."""
+    names, at = [], 32
+    for _ in range(reply[1]):
+        size = reply[at]
+        names.append(bytes(reply[at + 1:at + 1 + size]).decode("latin-1"))
+        at += 1 + size
+    return names
+
+
+def make_extension_list_reply(wire, seq, names):
+    """A ListExtensions reply naming only `names`."""
+    data = b"".join(bytes([len(n)]) + n.encode("latin-1") for n in names)
+    data += bytes(-len(data) % 4)
+    return bytes([1, len(names)]) + wire.pack16(seq) + wire.pack32(len(data) // 4) + bytes(24) + data
+
+
 def cstrings(data):
     return [p.decode("latin-1") for p in data.split(b"\0") if p]
 

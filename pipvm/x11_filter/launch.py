@@ -22,16 +22,28 @@ MODES = ["own-only"] + ["+".join(combination) for size in range(1, len(FEATURE_F
                         for combination in itertools.combinations(FEATURE_FLAGS, size)]
 
 
-def command(display, number, mode):
-    """The command line of the filter: the host's `display` in, display :`number` out."""
+def window_classes(text):
+    """The WM_CLASS names in a saved x11-window setting ("a,b"), as a list; [] for none."""
+    return [name.strip() for name in (text or "").split(",") if name.strip()]
+
+
+def command(display, number, mode, classes=()):
+    """The command line of the filter: the host's `display` in, display :`number` out. `classes`: windows of those
+    WM_CLASS names the program may draw inside (and no others, and it then makes no windows of its own)."""
     if mode not in MODES:
         raise Error(f"{mode!r} is not an X11 mode (choose from: {', '.join(MODES)})")
+    if classes and "geometry" not in mode.split("+"):
+        raise Error("drawing in another program's window needs the geometry feature, to find the window: "
+                    "use an x11 mode with geometry, such as geometry")
     line = [sys.executable, "-m", "pipvm.x11_filter", "--display", display, "--listen", f":{number}", "--own-only"]
-    return line + [FEATURE_FLAGS[feature] for feature in mode.split("+") if feature in FEATURE_FLAGS]
+    line += [FEATURE_FLAGS[feature] for feature in mode.split("+") if feature in FEATURE_FLAGS]
+    for name in classes:
+        line += ["--allow-window-class", name]
+    return line
 
 
 @contextlib.contextmanager
-def filter_running(mode, log_path, display=None, timeout=START_TIMEOUT):
+def filter_running(mode, log_path, display=None, timeout=START_TIMEOUT, classes=()):
     """Start the filter on its own display and yield the path of its socket; stop it afterwards.
 
     Its decisions and refusals are written to `log_path`. The socket is only for you (mode 0600)."""
@@ -40,7 +52,7 @@ def filter_running(mode, log_path, display=None, timeout=START_TIMEOUT):
         raise Error("there is no DISPLAY, so there is no display to show the program's windows on")
     number = lazy.free_display(SOCKET_DIR, FIRST_DISPLAY)
     socket_path = SOCKET_DIR / f"X{number}"
-    argv = command(display, number, mode)
+    argv = command(display, number, mode, classes)
     with open(log_path, "w") as log:
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         try:

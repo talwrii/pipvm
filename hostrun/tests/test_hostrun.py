@@ -41,6 +41,17 @@ class ServeOptions(unittest.TestCase):
     def test_ask_unknown_is_a_flag(self):
         self.assertTrue(self.parse("--ask-unknown").ask_unknown)
 
+    def test_gui_asker_overrides_the_environment_approver(self):
+        args = self.parse("--ask-gui", env={"HOSTRUN_APPROVE_CMD": "other"})
+        self.assertTrue(args.ask_gui)
+        with patch("pip_vm_hostrun.cli.Server") as server:
+            cli.server_main(["serve", "--ask-gui", "tool"])
+        self.assertIs(server.call_args.kwargs["approver"], cli.gui_approver)
+
+    def test_gui_and_explicit_approver_are_mutually_exclusive(self):
+        with self.assertRaises(SystemExit):
+            self.parse("--ask-gui", "--approve-cmd", "other")
+
 
 class PolicyTests(unittest.TestCase):
     def test_first_match_wins_and_unknown_is_refused_by_default(self):
@@ -453,6 +464,30 @@ class Approvers(unittest.TestCase):
             self.assertEqual(ran.call_args.args[0], ["a", "echo hi"])
             ran.return_value.returncode = 1
             self.assertEqual(command_approver("a")("echo hi", ["echo", "hi"]), "no")
+    def test_gui_approval_survives_the_button_destroying_its_window(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from pip_vm_hostrun.server import gui_approver
+
+        class TclError(Exception):
+            pass
+
+        root = Mock()
+        root.winfo_screenwidth.return_value = 1200
+        root.winfo_screenheight.return_value = 800
+        root.destroy.side_effect = [None, TclError("already destroyed")]
+        buttons = []
+
+        def button(*args, **kwargs):
+            buttons.append(kwargs)
+            return Mock()
+
+        root.mainloop.side_effect = lambda: buttons[-1]["command"]()
+        ttk = SimpleNamespace(Frame=Mock(), Label=Mock(), Scrollbar=Mock(), Button=button)
+        tk = SimpleNamespace(Tk=lambda: root, Text=Mock(), TclError=TclError, ttk=ttk)
+        with patch.dict(sys.modules, {"tkinter": tk, "tkinter.ttk": ttk}):
+            self.assertEqual(gui_approver("allow true", None, "Replace policy?"), "once")
+        self.assertEqual(buttons[-1]["text"], "Replace policy")
 
 
 class TerminalSharing(Roundtrip):

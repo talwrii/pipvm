@@ -38,8 +38,9 @@ the host, which decides whether to run it. So a tool can be written once and wor
   instead of refused, and the jail may **propose a policy**. A proposal shows you its whole text, and, if a
   policy already exists, what would change. It is written (mode 600) only if you say yes, and it replaces
   the existing policy, which is kept beside it as `NAME.policy.old`. A server not started with
-  `--ask-unknown` refuses proposals. Set `HOSTRUN_APPROVE_CMD` (or `--approve-cmd`) to be asked by a command of your own, such as a
-  dialog, instead of on the terminal.
+  `--ask-unknown` refuses proposals. Use `--ask-gui` to review the entire command or proposed policy (including its
+  diff) in a scrollable Tkinter popup on the host; closing the popup denies it. Alternatively, set
+  `HOSTRUN_APPROVE_CMD` (or `--approve-cmd`) to be asked by a command of your own instead of on the terminal.
 - **Terminals.** If the jailed caller's stdin, stdout or stderr is a terminal (and not captured), the
   command gets the server's terminal in that place, so `sudo` can prompt you and a full-screen program
   can draw. Run the server in the terminal you are working in (pip-vm does this for you). Otherwise

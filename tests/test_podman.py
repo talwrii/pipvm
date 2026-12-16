@@ -108,6 +108,14 @@ class RunCommand(PodmanCase):
     def test_the_network_is_only_given_when_asked_for(self):
         self.assertNotIn("--network", self.command(net=True))
 
+    def test_extra_flags_come_after_pip_vms_own_and_before_the_image(self):
+        command = self.command(extra_flags=["--device", "/dev/bus/usb/001/010"])
+        at = command.index("--device")
+        self.assertEqual(command[at:at + 2], ["--device", "/dev/bus/usb/001/010"])
+        self.assertGreater(at, command.index("--pids-limit"))
+        self.assertEqual(command[-3:], ["localhost/pipvm-tool", "tool", "--help"])
+        self.assertNotIn("--device", self.command())         # none unless asked for
+
     def test_mounts_are_read_only_or_read_write_and_the_program_starts_in_the_workdir(self):
         command = self.command(mounts=[Share(Path("/srv/data"), "cwd", "/srv/data", True),
                                        Share(Path("/srv/cfg"), "config", "/home/pipvm/.config/tool", False)],
@@ -131,6 +139,27 @@ class BuildAndInstall(PodmanCase):
         self.assertTrue(build.startswith("build --tag localhost/pipvm-tool --file "))
         self.assertIn("run --rm --network none localhost/pipvm-tool ls -1 /opt/bin", listing)
         self.assertIn('"install", "tool"]', (self.directory / "log.txt.containerfile").read_text())
+
+    def test_install_saves_podman_flags(self):
+        self.install("--podman-flags=--device /dev/bus/usb/001/010")
+        self.assertEqual(apps.get("tool").setting("podman-flags"), "--device /dev/bus/usb/001/010")
+
+    def test_install_saves_sidecars_and_run_uses_them(self):
+        self.install("--sidecar=sleep 10", "--sidecar=udev-cli --subsystem usb")
+        self.assertEqual(apps.get("tool").setting("sidecar"), ["sleep 10", "udev-cli --subsystem usb"])
+        with patch("pipvm.cli.sidecars") as sidecar:
+            self.assertEqual(cli.run(self.parse("run", "tool")), 0)
+        sidecar.assert_called_once_with([["sleep", "10"], ["udev-cli", "--subsystem", "usb"]])
+
+    def test_invalid_sidecar_is_refused_before_building(self):
+        with self.assertRaisesRegex(Error, "sidecar command cannot be split"):
+            self.install("--sidecar=bad 'quote")
+        self.assertEqual(self.calls(), [])
+
+    def test_podman_flags_that_cannot_be_split_are_refused_before_building(self):
+        with self.assertRaisesRegex(Error, "cannot be split"):
+            self.install("--podman-flags=--device 'unclosed")
+        self.assertEqual(self.calls(), [])                    # podman was never called
 
     def test_a_failed_build_is_an_error(self):
         with patch.dict(os.environ, {"FAKE_EXIT": "3"}), self.assertRaisesRegex(Error, "could not build"):
@@ -224,6 +253,31 @@ class Run(PodmanCase):
         cli.set_setting(self.parse("set", "tool", "net", "on"))
         self.assertNotIn("--network", self.run_app()[0])
         self.assertIn("--network", self.run_app("--no-net")[0])
+
+    def test_podman_flags_flag_and_saved_setting(self):
+        flags = "--device /dev/bus/usb/001/010"
+        self.assertNotIn("--device", self.run_app()[0])
+        command, _ = self.run_app("--podman-flags", flags)
+        self.assertEqual(command[command.index("--device") + 1], "/dev/bus/usb/001/010")
+        cli.set_setting(self.parse("set", "tool", "podman-flags", flags))
+        self.assertIn("--device", self.run_app()[0])
+        self.assertNotIn("--device", self.run_app("--podman-flags=")[0])   # an empty flag is none, not the setting
+        cli.set_setting(self.parse("set", "tool", "podman-flags", "default"))
+        self.assertNotIn("--device", self.run_app()[0])
+        self.assertIsNone(apps.get("tool").setting("podman-flags"))
+
+    def test_podman_flags_that_cannot_be_split_are_refused_and_not_saved(self):
+        with self.assertRaisesRegex(Error, "cannot be split"):
+            cli.set_setting(self.parse("set", "tool", "podman-flags", "--device 'unclosed"))
+        self.assertIsNone(apps.get("tool").setting("podman-flags"))
+        with self.assertRaisesRegex(Error, "cannot be split"):
+            self.run_app("--podman-flags", "--device 'unclosed")
+
+    def test_info_shows_the_podman_flags(self):
+        cli.set_setting(self.parse("set", "tool", "podman-flags", "--device /dev/null"))
+        with patch("builtins.print") as shown:
+            cli.info(self.parse("info", "tool"))
+        self.assertIn("podman-flags\t--device /dev/null", [call.args[0] for call in shown.call_args_list])
 
     def test_the_current_directory_is_mounted_read_only_and_the_program_starts_there(self):
         cli.set_setting(self.parse("set", "tool", "mount-cwd", "ro"))
@@ -326,19 +380,17 @@ class X11Filter(PodmanCase):
         self.run_app()
         self.assertEqual(self.started, [])
 
-    def test_install_can_turn_it_on_for_podman_apps_only(self):
+    def test_install_can_turn_it_on(self):
         self.install("--x11", "geometry", "--name", "other")
         self.assertEqual(apps.get("other").setting("x11"), "geometry")
-        with self.assertRaisesRegex(Error, "podman apps"):
-            cli.install(self.parse("install", "--x11", "own-only", "pkg"))      # no --podman
 
-    def test_a_vm_app_cannot_use_it(self):
+    def test_a_vm_app_can_use_it(self):
         vm = apps.App("vmapp")
         vm.directory.mkdir(parents=True)
         vm.disk.write_text("")
         vm.meta.write_text("{}")
-        with self.assertRaisesRegex(Error, "podman apps"):
-            cli.set_setting(self.parse("set", "vmapp", "x11", "own-only"))
+        cli.set_setting(self.parse("set", "vmapp", "x11", "own-only"))
+        self.assertEqual(apps.get("vmapp").setting("x11"), "own-only")
 
     def test_info_shows_it(self):
         cli.set_setting(self.parse("set", "tool", "x11", "own-only"))

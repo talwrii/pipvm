@@ -75,6 +75,12 @@ class MachineCommand(unittest.TestCase):
         command = self.machine().run_command(["env"], env={"MESSAGE": "two words; rm -rf /"})
         self.assertIn("MESSAGE='two words; rm -rf /' ", command[-1])
 
+    def test_extra_qemu_flags_are_added_last_and_as_they_are(self):
+        flags = ["-device", "qemu-xhci", "-device", "usb-host,vendorid=0x0a12,productid=0x0001"]
+        command = self.machine(qemu_flags=flags).command()
+        self.assertEqual(command[-4:], flags)
+        self.assertEqual(len(self.machine().command()), len(command) - 4)      # and nothing else is added
+
     def test_shared_directories_become_virtfs_arguments(self):
         from pipvm.vm import Share
         machine = self.machine(shares=[Share(Path("/h/a"), "a", "/home/pipvm/.config/a"),
@@ -293,15 +299,31 @@ class XephyrSetting(unittest.TestCase):
         self.assertEqual(self.run_tool(), "display")
 
     def test_unknown_settings_and_values_are_refused(self):
-        for arguments in (["set", "tool", "nonsense", "on"], ["set", "tool", "xephyr", "maybe"]):
-            with self.assertRaises(SystemExit), patch("sys.stderr"):
-                cli.parser().parse_args(arguments)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            cli.parser().parse_args(["set", "tool", "nonsense", "on"])
+        with self.assertRaises(Error):
+            cli.set_setting(cli.parser().parse_args(["set", "tool", "xephyr", "maybe"]))
 
     def test_list_shows_the_setting(self):
         self.set("off")
         with patch("builtins.print") as shown:
             cli.list_apps(None)
         self.assertIn("xephyr off", shown.call_args.args[0])
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class SidecarRuns(unittest.TestCase):
+    def setUp(self):
+        XephyrSetting.setUp(self)
+
+    def test_saved_sidecar_wraps_a_vm_run(self):
+        self.app.set_setting("sidecar", ["sleep 10"])
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, patch("pipvm.cli.sidecars") as sidecar:
+            machine.return_value.__enter__.return_value.run.return_value = 7
+            status = cli.run(cli.parser().parse_args(["run", "--no-xephyr", "tool"]))
+        self.assertEqual(status, 7)
+        sidecar.assert_called_once_with([["sleep", "10"]])
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
@@ -360,6 +382,145 @@ class InfoCommand(XephyrSetting):
 
 
 @unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class QemuFlags(XephyrSetting):
+    FLAGS = "-device qemu-xhci -device 'usb-host,vendorid=0x0a12,productid=0x0001'"
+
+    def flags_of_run(self, *options):
+        """The qemu_flags given to the Machine of a run."""
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine") as machine, patch("pipvm.cli.run_with_display", return_value=0), \
+             patch("pipvm.cli.log"):
+            cli.run(cli.parser().parse_args(["run", *options, "tool"]))
+        return machine.call_args.kwargs["qemu_flags"]
+
+    def save(self, value):
+        with patch("pipvm.cli.log"):
+            cli.set_setting(cli.parser().parse_args(["set", "tool", "qemu-flags", value]))
+
+    def test_none_by_default(self):
+        self.assertEqual(self.flags_of_run(), [])
+
+    def test_the_flag_is_split_like_a_shell_would(self):
+        self.assertEqual(self.flags_of_run("--qemu-flags", self.FLAGS),
+                         ["-device", "qemu-xhci", "-device", "usb-host,vendorid=0x0a12,productid=0x0001"])
+
+    def test_a_value_that_starts_with_dashes_is_accepted(self):
+        self.assertEqual(self.flags_of_run("--qemu-flags", "--usb blah"), ["--usb", "blah"])
+
+    def test_the_saved_setting_is_used_and_the_flag_beats_it(self):
+        self.save(self.FLAGS)
+        self.assertEqual(self.flags_of_run()[:2], ["-device", "qemu-xhci"])
+        self.assertEqual(self.flags_of_run("--qemu-flags=-no-reboot"), ["-no-reboot"])
+        self.assertEqual(self.flags_of_run("--qemu-flags="), [])      # an empty flag is none, not the setting
+
+    def test_default_forgets_them(self):
+        self.save(self.FLAGS)
+        self.save("default")
+        self.assertEqual(self.flags_of_run(), [])
+        self.assertIsNone(cli.apps.get("tool").setting("qemu-flags"))
+
+    def test_text_that_cannot_be_split_is_refused_and_not_saved(self):
+        with self.assertRaises(Error):
+            self.save("-device 'unclosed")
+        self.assertIsNone(cli.apps.get("tool").setting("qemu-flags"))
+        with self.assertRaises(Error):
+            self.flags_of_run("--qemu-flags", "-device 'unclosed")
+
+    def test_the_run_says_what_it_added(self):
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine"), patch("pipvm.cli.run_with_display", return_value=0), \
+             patch("pipvm.cli.log") as logged:
+            cli.run(cli.parser().parse_args(["run", "--qemu-flags=-no-reboot", "tool"]))
+        self.assertIn("extra QEMU flags: -no-reboot", [call.args[0] for call in logged.call_args_list])
+
+    def test_exec_takes_them_too(self):
+        parsed = cli.parser().parse_args(["exec", "--qemu-flags=-no-reboot", "--", "true"])
+        self.assertEqual(parsed.qemu_flags, "-no-reboot")
+        self.assertEqual(cli.qemu_flags_wanted(parsed.qemu_flags, None), ["-no-reboot"])
+        self.assertEqual(cli.qemu_flags_wanted(None, None), [])        # anonymous: no saved setting to fall back on
+
+    def test_info_shows_them(self):
+        self.save("-no-reboot --verbose")
+        with patch("builtins.print") as shown:
+            cli.info(cli.parser().parse_args(["info", "tool"]))
+        self.assertIn("qemu-flags\t-no-reboot --verbose", [call.args[0] for call in shown.call_args_list])
+
+    def test_install_takes_them_too_and_they_start_out_unset(self):
+        parse = cli.parser().parse_args
+        self.assertEqual(parse(["install", f"--qemu-flags={self.FLAGS}", "tool"]).qemu_flags, self.FLAGS)
+        self.assertEqual(parse(["install", "--qemu-flags", "--usb blah", "tool"]).qemu_flags, "--usb blah")
+        self.assertIsNone(parse(["install", "tool"]).qemu_flags)
+
+    def test_install_refuses_text_that_cannot_be_split_before_building_anything(self):
+        with patch("pipvm.cli.image.ensure_prepared", side_effect=AssertionError("built a disk")):
+            with self.assertRaises(Error):
+                cli.install(cli.parser().parse_args(["install", "--qemu-flags=-device 'unclosed", "cowsay"]))
+
+    def test_a_podman_app_has_no_qemu_to_give_flags_to(self):
+        with patch("pipvm.cli.podman.build", side_effect=AssertionError("built an image")):
+            with self.assertRaises(Error):
+                cli.install(cli.parser().parse_args(["install", "--podman", f"--qemu-flags={self.FLAGS}", "cowsay"]))
+
+    def test_a_vm_app_has_no_podman_to_give_flags_to(self):
+        with patch("pipvm.cli.image.ensure_prepared", side_effect=AssertionError("built a disk")):
+            with self.assertRaisesRegex(Error, "podman apps"):
+                cli.install(cli.parser().parse_args(["install", "--podman-flags=--device /dev/null", "cowsay"]))
+        with self.assertRaisesRegex(Error, "podman app"):
+            cli.set_setting(cli.parser().parse_args(["set", "tool", "podman-flags", "--device /dev/null"]))
+        self.assertIsNone(cli.apps.get("tool").setting("podman-flags"))
+        with self.assertRaisesRegex(Error, "podman app"):
+            self.flags_of_run("--podman-flags", "--device /dev/null")
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
+class XephyrSize(XephyrSetting):
+    def size_of_run(self, *options):
+        """The size the display of a run is started with."""
+        with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
+             patch("pipvm.cli.Machine"), patch("pipvm.cli.log"), \
+             patch("pipvm.cli.run_with_display", return_value=0) as display:
+            cli.run(cli.parser().parse_args(["run", *options, "tool"]))
+        return display.call_args.kwargs["size"]
+
+    def save(self, value):
+        from types import SimpleNamespace      # not parsed: a value like -5x40 would be taken for an option
+        with patch("pipvm.cli.log"):
+            cli.set_setting(SimpleNamespace(name="tool", setting="xephyr-size", value=value))
+
+    def test_the_default_is_640x400(self):
+        self.assertEqual(self.size_of_run(), "640x400")
+
+    def test_the_flag_sets_it_for_one_run(self):
+        self.assertEqual(self.size_of_run("--xephyr-size=480x64"), "480x64")
+        self.assertEqual(self.size_of_run(), "640x400")
+
+    def test_the_saved_setting_is_used_and_the_flag_beats_it(self):
+        self.save("480x64")
+        self.assertEqual(self.size_of_run(), "480x64")
+        self.assertEqual(self.size_of_run("--xephyr-size=300x40"), "300x40")
+
+    def test_default_forgets_it(self):
+        self.save("480x64")
+        self.save("default")
+        self.assertEqual(self.size_of_run(), "640x400")
+        self.assertIsNone(cli.apps.get("tool").setting("xephyr-size"))
+
+    def test_bad_sizes_are_refused_and_not_saved(self):
+        for bad in ("480", "x64", "480x", "axb", "0x0", "15x400", "99999x400", "480x64x2", "-5x40"):
+            with self.assertRaises(Error, msg=bad):
+                self.save(bad)
+            with self.assertRaises(Error, msg=bad):
+                self.size_of_run(f"--xephyr-size={bad}")
+        self.assertIsNone(cli.apps.get("tool").setting("xephyr-size"))
+
+    def test_info_shows_it(self):
+        self.save("480x64")
+        with patch("builtins.print") as shown:
+            cli.info(cli.parser().parse_args(["info", "tool"]))
+        self.assertIn("xephyr-size\t480x64", [call.args[0] for call in shown.call_args_list])
+
+
+@unittest.skipUnless(shutil.which("qemu-img"), "qemu-img is not installed")
 class NetSetting(XephyrSetting):
     def net_of_run(self, *options):
         """Whether the machine of a run was given the network."""
@@ -405,8 +566,9 @@ class HostrunSetting(XephyrSetting):
         import contextlib
 
         @contextlib.contextmanager
-        def server(name, ask_unknown=False):
+        def server(name, ask_unknown=False, ask_gui=False):
             self.asked_unknown = ask_unknown
+            self.asked_gui = ask_gui
             yield Path(f"/run/user/1/pip-vm-hostrun/{name}/hostrun.sock")
 
         with patch("pipvm.cli.image.ensure_key", return_value=self.directory / "key"), \
@@ -439,13 +601,22 @@ class HostrunSetting(XephyrSetting):
     def test_ask_unknown_turns_hostrun_on_for_that_run_only(self):
         call = self.run_plain("--hostrun-ask-unknown")
         self.assertTrue(self.asked_unknown)
+        self.assertFalse(self.asked_gui)
         self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
         self.assertEqual(self.run_plain().kwargs["forwards"], [])      # nothing was saved
         self.assertIsNone(self.app.setting("hostrun"))
 
+    def test_ask_gui_uses_gui_approval_and_unknown_mode_for_this_run(self):
+        call = self.run_plain("--ask-gui")
+        self.assertTrue(self.asked_unknown)
+        self.assertTrue(self.asked_gui)
+        self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
+        self.assertEqual(self.run_plain().kwargs["forwards"], [])
+
     def test_ask_unknown_contradicts_no_hostrun(self):
-        with self.assertRaises(Error):
-            self.run_plain("--no-hostrun", "--hostrun-ask-unknown")
+        for flag in ("--hostrun-ask-unknown", "--ask-gui"):
+            with self.subTest(flag=flag), self.assertRaises(Error):
+                self.run_plain("--no-hostrun", flag)
 
     def test_the_server_is_started_with_the_flag_only_when_asked(self):
         socket = self.directory / "hostrun.sock"
@@ -457,6 +628,10 @@ class HostrunSetting(XephyrSetting):
             with cli.hostrun_server("tool", ask_unknown=True):
                 pass
             self.assertEqual(popen.call_args.args[0], ["/bin/pip-vm-hostrun", "serve", "--quiet", "--ask-unknown", "tool"])
+            with cli.hostrun_server("tool", ask_unknown=True, ask_gui=True):
+                pass
+            self.assertEqual(popen.call_args.args[0],
+                             ["/bin/pip-vm-hostrun", "serve", "--quiet", "--ask-unknown", "--ask-gui", "tool"])
             with cli.hostrun_server("tool"):
                 pass
             self.assertEqual(popen.call_args.args[0], ["/bin/pip-vm-hostrun", "serve", "--quiet", "tool"])
@@ -843,6 +1018,13 @@ class Reinstall(unittest.TestCase):
         self.assertEqual(again.exes(), ["my-tool"])
         self.assertTrue((self.directory / "bin" / "my-tool").exists())
         self.assertFalse((self.directory / "data" / "pipvm" / "replaced" / "my-tool").exists())   # tidied up
+
+    def test_qemu_flags_given_at_install_are_saved_and_survive_a_reinstall(self):
+        flags = "-device qemu-xhci -device usb-host,vendorid=0x8087,productid=0x0026"
+        self.run_cli("install", f"--qemu-flags={flags}", str(self.project))
+        self.assertEqual(apps.get("my-tool").setting("qemu-flags"), flags)
+        self.run_cli("reinstall", "my-tool")
+        self.assertEqual(apps.get("my-tool").setting("qemu-flags"), flags)
 
     def test_sizes_can_be_changed_when_reinstalling(self):
         self.run_cli("install", str(self.project))

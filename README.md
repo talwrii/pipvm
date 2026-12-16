@@ -35,7 +35,12 @@ pip-vm run cowsay -- -t "hello"          # the same without the command on your 
 echo hi | pip-vm run --exe cat cowsay    # --exe: the program to run, when it is not named like the package
 pip-vm run --net httpie -- example.com   # let this run use the internet (it has none by default)
 pip-vm install --allow-net httpie        # or let the app use the internet on every run (a saved setting)
+pip-vm install --qemu-flags='-device qemu-xhci -device usb-host,vendorid=0x0a12,productid=0x0001' tool
+                                         # or give the VM a USB device on every run (a saved setting; your own
+                                         # QEMU flags run with your privileges and can undo the jail's limits)
 pip-vm set httpie net off                # change that later: on, off, or default
+pip-vm install --sidecar 'udev-cli --subsystem usb --run /path/to/helper' app
+                                         # run a host helper alongside each app run; repeat --sidecar for more
 pip-vm run --dbus org.freedesktop.Notifications app   # let this run call that host D-Bus service, and no other
 pip-vm run --hostrun app                 # let the app ask the host to run commands your policy allows
 pip-vm run --shell cowsay                # a shell in the VM, to look around
@@ -51,6 +56,14 @@ command always runs in a VM. A file that is already there and is not pipvm's own
 Commands started this way have no network unless the app has the saved `net` setting
 (`pip-vm install --allow-net`, or `pip-vm set NAME net on`); `pip-vm run --net` or `--no-net` overrides it for one run.
 
+`install --sidecar 'COMMAND ARGS'` (repeatable) saves host commands to run alongside each app run, for
+both VM and Podman apps. The commands are split into arguments, not run through a shell, and start as your
+user before the app. Their standard output is discarded; standard error reaches your terminal. When the
+app exits (or startup fails), pip-vm sends SIGTERM to each sidecar's process group, waits up to three
+seconds, then sends SIGKILL and waits. Sidecars have **your host privileges** and are not constrained by
+the guest's policy; only configure commands you trust. `pip-vm set NAME sidecar 'COMMAND ARGS'` replaces
+them with one command, and `pip-vm set NAME sidecar default` removes them. Reinstalling keeps the setting.
+
 ### Reaching the host, narrowly
 Everything below is off unless you ask for it, and each uses a unix socket forwarded into the VM over ssh,
 so no directory is shared and no network is needed.
@@ -61,7 +74,10 @@ so no directory is shared and no network is needed.
   for the run and forwards its socket; inside the VM, `hostrun COMMAND` asks the host to run COMMAND, which a
   policy file (`~/.config/pip-vm/hostrun/NAME.policy`) allows, denies or asks you about; a command no rule
   matches is refused. `pip-vm run --hostrun-ask-unknown NAME ...` asks about those instead, and lets the
-  program propose a policy (shown to you whole). `pip-vm info NAME --hostrun-policy` prints the policy. The package is in
+  program propose a policy (shown to you whole). Add `--ask-gui` to show approvals in a scrollable Tkinter popup
+  rather than on the terminal; `--ask-gui` also implies `--hostrun-ask-unknown`. For example,
+  `pip-vm run --ask-gui gopro-wifi -- --create-policy --iface IFACE`. `pip-vm info NAME --hostrun-policy`
+  prints the policy. The package is in
   [`hostrun/`](hostrun/README.md); install it on the host with `pipx install ./hostrun`.
 
 * The program runs in the guest as an unprivileged user. QEMU itself runs as you, not root.

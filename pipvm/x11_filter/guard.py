@@ -51,6 +51,7 @@ REF = "ref"      # the client's own, the server's (root, default colormap) or 0 
 FOREIGN, ROOT, KEYS, WINDOW, CLIPBOARD, EXTENSION, SERVER, UNKNOWN = (
     "foreign", "root", "keys", "window", "clipboard", "extension", "server", "unknown")
 ROOT_PROPERTY_EVENTS = "root-property-events"    # see ROOT_PROPERTY_EVENT_ONLY
+TOPLEVEL = "toplevel"                            # a window of the screen, refused to a client that is confined
 
 # --- requests the guard treats specially ---------------------------------------------------------------------------
 GET_IMAGE, QUERY_EXTENSION, SEND_EVENT = OPCODE["GetImage"], OPCODE["QueryExtension"], OPCODE["SendEvent"]
@@ -93,6 +94,10 @@ _DENIED = {
     "SetAccessControl": (SERVER, "SetAccessControl changes who may connect"),
 }
 DENIED = {OPCODE[name]: why for name, why in _DENIED.items()}
+# Refused requests that get no reply, and that toolkits make as a matter of course (Tk moves the focus to another of
+# its windows when one closes). An error for them makes Tk exit, so the proxy drops them without one: refused all
+# the same, but the client carries on as if the window manager had ignored it.
+QUIET_REFUSALS = opcodes("SetInputFocus", "WarpPointer")
 
 # --- requests that name no resource and read nothing private ------------------------------------------------------
 PLAIN = opcodes(
@@ -145,6 +150,20 @@ _FIELDS = {
 }
 FIELDS = {OPCODE[name]: fields for name, fields in _FIELDS.items()}
 
+# --- another program's window the client has been given leave to use (--allow-window-class) --------------------------
+# The proxy decides which foreign windows these are: it asks the server for the window's WM_CLASS, and puts the id in
+# ids.trusted for the length of one request when the class is on the client's list. Only two uses are then allowed:
+# as the parent of a new window of the client's own (the way work-movie draws buttons on a video), and selecting the
+# window's structure events (its resizes and its destruction) to keep those windows in place. Everything else about
+# it stays refused as foreign: its pixels, its input, its properties, moving, mapping or destroying it.
+TRUSTED_FIELDS = {(OPCODE["CreateWindow"], ARG2), (OPCODE["ChangeWindowAttributes"], ARG1)}
+STRUCTURE_NOTIFY = 1 << 17
+
+
+def trust_candidates(wire, op, req):
+    """The ids this request names where a trusted window would be allowed: those the proxy should look up."""
+    return [wire.u32(req, offset) for code, offset in TRUSTED_FIELDS if code == op]
+
 # --- value lists: ids hidden in the "set these attributes" tail of a request --------------------------------------
 ValueList = namedtuple("ValueList", "mask_at mask_bytes values_at roles")
 # bits of the value masks (X11 protocol, CreateWindow / CreateGC / ConfigureWindow)
@@ -179,6 +198,8 @@ class Ids:
         if not base or base & mask:
             raise ValueError("this server gave the client no usable resource id range")
         self.base, self.mask, self.roots = base, mask, set(roots)
+        self.trusted = set()      # other programs' windows this client may use in two ways (see TRUSTED_FIELDS)
+        self.confined = False     # True: the client may make no top-level windows, only children of windows it may use
 
     def kind(self, ident):
         """none, own, root, server (another server-made resource) or foreign (someone else's)."""
@@ -226,6 +247,23 @@ def judge(ids, role, ident, what):
                   f"{what} 0x{ident:x} is " + ("the root window" if kind == "root" else "not this client's own"))
 
 
+def _makes_top_level_window(ids, wire, op, req):
+    """A new window, or a moved one, whose parent is the root: a window of the screen, not one inside another."""
+    if op == OPCODE["CreateWindow"]:
+        return ids.kind(wire.u32(req, ARG2)) == "root"
+    if op == OPCODE["ReparentWindow"]:
+        return ids.kind(wire.u32(req, ARG2)) == "root"
+    return False
+
+
+def _trusted_use(wire, op, req):
+    """None if this use of a trusted window is one of the two allowed, else the refusal."""
+    if op == CHANGE_WINDOW_ATTRIBUTES and not (wire.u32(req, ARG2) == 1 << WINDOW_EVENT_MASK
+                                              and not wire.u32(req, ARG3) & ~STRUCTURE_NOTIFY):
+        return refuse(FOREIGN, "only structure events (resize, destroy) may be selected on this window")
+    return None
+
+
 def value_fields(wire, req, spec):
     """[(role, id)] for the id-valued entries of a value list."""
     mask = wire.u16(req, spec.mask_at) if spec.mask_bytes == 2 else wire.u32(req, spec.mask_at)
@@ -260,15 +298,24 @@ def _check(ids, wire, atoms, extensions, op, req, pixmaps):
         # Tk does this at start-up. It reveals that *some* root property changed (not which value), so it gets a
         # tag of its own and a default exception; every other change to the root stays refused as "root".
         return refuse(ROOT_PROPERTY_EVENTS, "selecting property-change events on the root window")
+    if op == SEND_EVENT and ids.kind(wire.u32(req, ARG1)) == "root" and _asks_wm_about_own_window(ids, wire, req):
+        return ALLOW
     if op in PLAIN:
         return ALLOW
+    if ids.confined and _makes_top_level_window(ids, wire, op, req):
+        return refuse(TOPLEVEL, "this program may only draw inside windows it has been given, not make windows of "
+                                "its own on the screen")
     if op not in FIELDS and op not in SELECTION_REQUESTS:
         return refuse(UNKNOWN, f"request {op} is not on the guard's list")
     # Whose resources come first. A refusal's tag is the reason an `allow` rule can relax, so the reasons that
     # follow (clipboard, screenshot) must only be reached once every id is the client's own: otherwise an
     # exception for the clipboard would also let through a conversion into another program's window.
     for offset, role in FIELDS.get(op, ()):
-        verdict = judge(ids, role, wire.u32(req, offset), "the resource")
+        ident = wire.u32(req, offset)
+        if ident in ids.trusted and (op, offset) in TRUSTED_FIELDS:
+            verdict = _trusted_use(wire, op, req)
+        else:
+            verdict = judge(ids, role, ident, "the resource")
         if verdict:
             return verdict
     if op in VALUES:
@@ -284,6 +331,19 @@ def _check(ids, wire, atoms, extensions, op, req, pixmaps):
         if selection in PROTECTED_SELECTIONS:
             return refuse(CLIPBOARD, f"the {selection} selection is the host's clipboard")
     return ALLOW
+
+
+# ICCCM / EWMH: a client asks the window manager to do something to its own window by sending an event to the root:
+# a synthetic UnmapNotify to withdraw it (Tk does this, and exits if refused), a ClientMessage such as _NET_WM_STATE
+# to change it. Event type -> where in the event the window it is about sits.
+SENT_EVENT = 12                       # the 32-byte event inside a SendEvent request
+WM_REQUEST_WINDOW = {18: 8, 33: 4}    # UnmapNotify: its `window`; ClientMessage: its `window`
+
+
+def _asks_wm_about_own_window(ids, wire, req):
+    kind = req[SENT_EVENT] & 0x7F
+    return (kind in WM_REQUEST_WINDOW and len(req) >= SENT_EVENT + 32
+            and ids.kind(wire.u32(req, SENT_EVENT + WM_REQUEST_WINDOW[kind])) == "own")
 
 
 def _check_extension(wire, extensions, op, req):

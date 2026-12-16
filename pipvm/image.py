@@ -18,11 +18,12 @@ BASE_URL = f"https://dl-cdn.alpinelinux.org/alpine/v{ALPINE.rpartition('.')[0]}/
 DISK_SIZE = "8G"  # the cloud image is only 128 MiB: far too small to install programs in. Its
                   # first-boot agent (tiny-cloud) grows the filesystem to fill the disk.
 # Raise this whenever PROVISION changes, so images prepared the old way are rebuilt.
-REVISION = 8
+REVISION = 9
 DISPLAY_REVISION = 3   # the first image whose sshd lets the host forward its display socket in
 SHARE_REVISION = 4     # the first image whose guest user has the host's uid, so shared host files are accessible
 INIT_REVISION = 8      # the first image with pipvm-init, a minimal init that boots much faster than OpenRC
 SERIAL_REVISION = 7    # the first image that serves ssh on a virtio-serial port, for the serial transport
+USB_REVISION = 9      # the first image with libusb, and USB device nodes owned by the program's user
 VM_EMULATOR_REVISION = 5   # the first image with a terminal emulator (xterm), to run text programs in a window
 
 
@@ -52,11 +53,17 @@ apk add --no-cache python3 py3-pip pipx openssh ca-certificates
 apk add --no-cache python3-tkinter font-dejavu
 # A terminal emulator, so a text program can run in a window of its own (pip-vm install --vm-emulator).
 apk add --no-cache xterm
+# The library a program needs to talk to a USB device that was passed through (pip-vm run --qemu-flags ...).
+apk add --no-cache libusb
 
 # Installed programs run as an ordinary user, with the host user's uid so that the host's files shared into
 # the VM are readable by it. Only the key pipvm made may log in, as that user (to run programs) or as root
 # (to mount directories and power off cleanly): nothing else has a way in.
 adduser -D -s /bin/sh -u @UID@ pipvm
+# USB devices passed through to the VM belong to that user too, so a program can open them. mdev takes the first
+# rule that matches, so this goes before the defaults.
+echo "bus/usb/.* pipvm:pipvm 0660" | cat - /etc/mdev.conf > /etc/mdev.conf.pipvm
+mv /etc/mdev.conf.pipvm /etc/mdev.conf
 echo "pipvm:$(head -c 24 /dev/urandom | base64)" | chpasswd
 echo "root:$(head -c 24 /dev/urandom | base64)" | chpasswd
 for home in /root /home/pipvm; do
@@ -308,6 +315,53 @@ def ensure_kernel(revision):
 
 def prepared_path():
     return cache_dir() / f"alpine-{ALPINE}-pipvm-r{REVISION}.qcow2"
+
+
+APK_NAME = re.compile(r"[a-z0-9][a-z0-9._+-]*")
+
+
+def check_packages(names):
+    """The Alpine package names, sorted and without repeats, or an Error for anything that is not a plain name
+    (an option, a path, a name with a repository tag: nothing but a name reaches apk)."""
+    for name in names:
+        if not APK_NAME.fullmatch(name):
+            raise Error(f"{name!r} is not an Alpine package name: write just the name (for example xdotool)")
+    return sorted(set(names))
+
+
+def extended_path(packages):
+    digest = hashlib.sha256("\n".join(packages).encode()).hexdigest()[:12]
+    return cache_dir() / f"alpine-{ALPINE}-pipvm-r{REVISION}-apk-{digest}.qcow2"
+
+
+def ensure_extended(packages):
+    """The prepared image with these Alpine packages added on top (apk), so they are there on every run without
+    being fetched again. Built on first use with the internet, then cached for that set of packages, as an
+    overlay on the prepared image. With no packages, that is the prepared image itself."""
+    base = ensure_prepared()
+    if not packages:
+        return base
+    path = extended_path(packages)
+    if path.exists():
+        return path
+    key = ensure_key()
+    log(f"adding {', '.join(packages)} to the VM image. This needs the internet and happens once for this "
+        "set of packages.")
+    part = path.with_name(path.name + ".part")
+    part.unlink(missing_ok=True)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(base), str(part)], check=True)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="pipvm-apk-") as logs:
+        with Machine(part, logs, key=key, net=True) as machine:
+            machine.wait_ready()
+            status = machine.run(["apk", "add", "--no-cache", *packages], user="root")
+    if status != 0:
+        part.unlink(missing_ok=True)
+        raise Error(f"could not add {', '.join(packages)} to the image (apk exited with status {status}); "
+                    "is every name an Alpine package?")
+    part.replace(path)
+    log(f"image ready ({time.monotonic() - started:.0f}s): {path}")
+    return path
 
 
 def ensure_prepared():

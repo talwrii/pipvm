@@ -15,13 +15,15 @@ from pathlib import Path
 from . import apps, dbus, hostterm, image, podman, projects
 from .util import Error, debug, log, set_debug
 from .x11_filter import launch as x11_launch
-from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, TRANSPORTS, Machine, Share
+from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, GUEST_X_SOCKET, TRANSPORTS, Machine, Share
 from .xephyr_run import cli as xephyr
 from .xephyr_run import lazy
 
 # Per-app settings that `pip-vm set` knows about, and what they mean.
 SETTINGS = {
     "xephyr": "show the program's windows in a Xephyr window that starts when it first uses X (default: on)",
+    "xephyr-size": "the size of that Xephyr screen, as WIDTHxHEIGHT; a small overlay wants a small one. `default` "
+                   "removes it (default: 640x400)",
     "config": "let the program read and write your ~/.config/<app>, if it exists (default: on)",
     "vm-emulator": "run the program in a terminal window (an xterm, shown in the Xephyr window) (default: off)",
     "host-emulator": "run the program in a window of a shared LXTerminal on your side, the VM running only the program (default: off)",
@@ -30,10 +32,21 @@ SETTINGS = {
     "mount-cwd": "mount the directory you run the program from into the VM, at the same path, and start the "
                  "program there: ro (read-only), rw (read-write) or off. Never your home directory or a directory "
                  "above it (default: off)",
-    "x11": "podman apps only: show the program's windows on your display through the X11 filter. own-only: it may "
+    "x11": "show the program's windows on your display through the X11 filter, instead of in Xephyr. own-only: it may "
            "use only its own windows (no screenshots, no keys, no clipboard). Add what it may also do, joined by +: "
            "geometry (read the position and size of other windows), clipboard (read what you copied), primary (read "
-           "what you highlighted), for example geometry+clipboard. off (default). A VM app uses xephyr instead",
+           "what you highlighted), for example geometry+clipboard. off (default: a VM app uses xephyr)",
+    "x11-window": "with x11: draw inside windows of these WM_CLASS names (comma separated) and make no windows of "
+                  "its own on the screen: it may only add child windows to them and watch their resizes, and cannot "
+                  "read, move or close them. Needs an x11 mode with geometry. off or default removes it",
+    "qemu-flags": "extra command-line arguments for QEMU on every run, written as one quoted string, for example "
+                  "'-device qemu-xhci -device usb-host,vendorid=0x0a12,productid=0x0001'. They are yours and run with "
+                  "your privileges, so they can undo the jail's limits. `default` removes them (default: none)",
+    "podman-flags": "extra command-line arguments for `podman run` on every run of a podman app, written as one "
+                    "quoted string, for example '--device /dev/bus/usb/001/010'. They are yours and run with your "
+                    "privileges, so they can undo the jail's limits. `default` removes them (default: none)",
+    "sidecar": "a host command started alongside each run, stopped with SIGTERM and waited for when the app exits. "
+               "Runs with your privileges, not the guest's. `default` removes all sidecars",
     "transport": "how pip-vm reaches the VM: net (ssh through a port on 127.0.0.1 forwarded to the guest) or "
                  "serial (ssh over a serial port that is a socket file; no port, and the guest needs no network "
                  "to be reached) (default: net)",
@@ -62,12 +75,14 @@ def local_source(spec):
 def install(args):
     if getattr(args, "podman", False):
         return install_podman(args)
-    if getattr(args, "x11", None):
-        raise Error("--x11 is for podman apps (use --podman); a VM app shows its windows through Xephyr")
     if getattr(args, "build", None) or getattr(args, "build_net", False):
         raise Error("--build and --build-net are for podman apps (use --podman)")
+    if getattr(args, "podman_flags", None):
+        raise Error("--podman-flags is for podman apps (use --podman); a VM app takes --qemu-flags")
     if args.host_emulator and args.vm_emulator:
         raise Error("--host-emulator and --vm-emulator are two ways of showing a terminal: pick one")
+    qemu_flags_wanted(getattr(args, "qemu_flags", None), None)   # refuse text that does not split, before a disk is built
+    sidecar_commands(getattr(args, "sidecar", None))  # host commands must be valid before building anything
     source = local_source(args.package)
     spec = str(source) if source else args.package
     name = apps.check_name(args.name or (re.sub(r"[-_.]+", "-", source.name).lower() if source
@@ -104,11 +119,19 @@ def install(args):
         log(f"{name} may ask the host to run commands your policy allows "
             f"(change it with: pip-vm set {name} hostrun off)")
         log(hostrun_policy_hint(name))
+    if getattr(args, "sidecar", None):
+        app.set_setting("sidecar", args.sidecar)
+        log(f"{name} will run these host sidecars: {', '.join(args.sidecar)} "
+            f"(change with: pip-vm set {name} sidecar COMMAND, or default to remove)")
     if args.mount_cwd:
         app.set_setting("mount-cwd", args.mount_cwd)
         log(f"{name} will get the directory you run it from, mounted "
             f"{'read-write' if args.mount_cwd == 'rw' else 'read-only'} "
             f"(change it with: pip-vm set {name} mount-cwd ro|rw|off)")
+    if getattr(args, "qemu_flags", None):
+        app.set_setting("qemu-flags", args.qemu_flags)
+        log(f"{name} will run with these extra QEMU flags: {args.qemu_flags} "
+            f"(change it with: pip-vm set {name} qemu-flags -- '-flag ...', or default to remove them)")
     if args.host_emulator:
         app.set_setting("host-emulator", True)
         log(f"{name} will run in a window of a shared LXTerminal on your side "
@@ -116,6 +139,10 @@ def install(args):
     if args.vm_emulator:
         app.set_setting("vm-emulator", True)
         log(f"{name} will run in a terminal window (change it with: pip-vm set {name} vm-emulator off)")
+    if getattr(args, "x11", None):
+        app.set_setting("x11", args.x11)
+        log(f"{name} will show its windows on your display through the X11 filter, {args.x11}, instead of in "
+            f"Xephyr (change it with: pip-vm set {name} x11 own-only|geometry|off)")
     log(f"installed {name}: " + (", ".join(written) if written else "no commands"))
     for exe in skipped:
         log(f"not creating {apps.bin_dir() / exe}: something else is already there. "
@@ -128,9 +155,11 @@ def install(args):
 def install_podman(args):
     """Install into a container image instead of a VM disk (see pipvm.podman)."""
     for flag, text in ((args.hostrun, "--hostrun"), (args.host_emulator, "--host-emulator"),
-                       (args.vm_emulator, "--vm-emulator")):
+                       (args.vm_emulator, "--vm-emulator"), (getattr(args, "qemu_flags", None), "--qemu-flags")):
         if flag:
             raise Error(f"{text} needs a VM; it cannot be used with --podman")
+    podman_flags_wanted(getattr(args, "podman_flags", None), None)   # refuse text that does not split, before building
+    sidecar_commands(getattr(args, "sidecar", None))
     source = local_source(args.package)
     spec = str(source) if source else args.package
     name = apps.check_name(args.name or (re.sub(r"[-_.]+", "-", source.name).lower() if source
@@ -160,6 +189,14 @@ def install_podman(args):
         log(f"{name} will get the directory you run it from, mounted "
             f"{'read-write' if args.mount_cwd == 'rw' else 'read-only'} "
             f"(change it with: pip-vm set {name} mount-cwd ro|rw|off)")
+    if getattr(args, "podman_flags", None):
+        app.set_setting("podman-flags", args.podman_flags)
+        log(f"{name} will run with these extra podman flags: {args.podman_flags} "
+            f"(change it with: pip-vm set {name} podman-flags -- '--flag ...', or default to remove them)")
+    if getattr(args, "sidecar", None):
+        app.set_setting("sidecar", args.sidecar)
+        log(f"{name} will run these host sidecars: {', '.join(args.sidecar)} "
+            f"(change with: pip-vm set {name} sidecar COMMAND, or default to remove)")
     if getattr(args, "x11", None):
         app.set_setting("x11", args.x11)
         log(f"{name} will show its windows through the X11 filter, {args.x11} "
@@ -213,11 +250,11 @@ def hostrun_socket(name):
 
 
 @contextlib.contextmanager
-def hostrun_server(name, ask_unknown=False):
+def hostrun_server(name, ask_unknown=False, ask_gui=False):
     """Run `pip-vm-hostrun serve NAME` for the length of one run and yield its socket.
 
-    It shares your terminal on purpose: its approval questions appear here. The socket is forwarded
-    into the VM over ssh, so the program asks through it, and the policy (kept on the host, in
+    It shares your terminal on purpose unless ask_gui is set: approvals then appear in a popup. The socket is
+    forwarded into the VM over ssh, so the program asks through it, and the policy (kept on the host, in
     ~/.config/pip-vm/hostrun/NAME.policy) decides what runs. A command no rule matches is refused, unless
     ask_unknown: then it is asked about, and the program may propose a policy.
     """
@@ -226,7 +263,7 @@ def hostrun_server(name, ask_unknown=False):
         raise Error("this app uses hostrun, which needs `pip-vm-hostrun` on the host: "
                     "pipx install <pipvm checkout>/hostrun")
     socket_path = hostrun_socket(name)
-    options = ["--ask-unknown"] if ask_unknown else []
+    options = (["--ask-unknown"] if ask_unknown else []) + (["--ask-gui"] if ask_gui else [])
     proc = subprocess.Popen([binary, "serve", "--quiet", *options, name])
     try:
         for _ in range(100):
@@ -245,6 +282,51 @@ def hostrun_server(name, ask_unknown=False):
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
+
+
+def sidecar_commands(values):
+    """Split user-configured host commands without invoking a shell. Refuse malformed or empty commands."""
+    commands = []
+    for text in values or []:
+        try:
+            argv = shlex.split(text)
+        except ValueError as error:
+            raise Error(f"sidecar command cannot be split: {error}") from error
+        if not argv:
+            raise Error("sidecar command cannot be empty")
+        commands.append(argv)
+    return commands
+
+
+@contextlib.contextmanager
+def sidecars(commands):
+    """Supervise host processes for one app run, including on startup failure or interruption."""
+    processes = []
+    try:
+        for argv in commands:
+            try:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        start_new_session=True)
+            except OSError as error:
+                raise Error(f"cannot start sidecar {shlex.join(argv)}: {error}") from error
+            processes.append((argv, proc))
+        yield
+    finally:
+        for argv, proc in reversed(processes):
+            if proc.poll() is not None:
+                log(f"sidecar {shlex.join(argv)} exited early (status {proc.returncode})")
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait()
 
 
@@ -372,10 +454,26 @@ def start_in(directory, argv):
     return ["sh", "-c", 'cd "$1" 2>/dev/null || cd; shift; exec "$@"', "sh", directory, *argv]
 
 
-def run_with_display(machine, argv, title, tty=False, forwards=(), env=None):
+DEFAULT_XEPHYR_SIZE = "640x400"
+
+
+def check_xephyr_size(text):
+    """WIDTHxHEIGHT as written, or an Error."""
+    match = re.fullmatch(r"(\d{1,5})x(\d{1,5})", text or "")
+    if not match or not all(16 <= int(number) <= 16384 for number in match.groups()):
+        raise Error(f"{text!r} is not a screen size: write WIDTHxHEIGHT, each from 16 to 16384 (for example 480x64)")
+    return text
+
+
+def xephyr_size_wanted(flag, app):
+    """This run's --xephyr-size, else the app's saved setting, else 640x400."""
+    return check_xephyr_size(flag if flag is not None else app.setting("xephyr-size", DEFAULT_XEPHYR_SIZE))
+
+
+def run_with_display(machine, argv, title, tty=False, forwards=(), env=None, size=DEFAULT_XEPHYR_SIZE):
     """Run the command with an X display forwarded into the VM from a Xephyr that is started only when
     the program first connects to X. A program that never uses X never causes a window."""
-    display = lazy.LazyXephyr(lazy.free_display(), "640x400", f"pipvm-{title}")
+    display = lazy.LazyXephyr(lazy.free_display(), size, f"pipvm-{title}")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # so a kill still cleans up
     display.open()
     debug("xephyr: display socket open (Xephyr itself starts when the program first connects)")
@@ -399,6 +497,8 @@ def run(args):
     argv = [args.exe or app.name, *command] if not args.shell else []
     if app.backend == "podman":
         return run_podman(args, app, argv)
+    if getattr(args, "podman_flags", None):
+        raise Error(f"--podman-flags needs a podman app, and {app.name} is a VM")
     choice = emulator_choice(args, app)
     here = cwd_share(args.mount_cwd, app)    # before anything starts: it may refuse
     if choice == "host" and not args.in_terminal:
@@ -422,36 +522,61 @@ def run(args):
     if vm_emulator and args.xephyr is False:
         raise Error(f"{app.name} runs in a terminal window, which is shown through Xephyr, "
                     f"so it cannot be run with --no-xephyr")
+    x11_mode = args.x11 if args.x11 is not None else app.setting("x11")
+    x11_mode = x11_mode if x11_mode in x11_launch.MODES else None   # "off" or unset: Xephyr as before
+    if x11_mode:
+        if args.xephyr or vm_emulator:
+            raise Error(f"{app.name} shows its windows through the X11 filter ({x11_mode}), and a run can use "
+                        f"that or Xephyr, not both (use --x11 off for Xephyr)")
+        if not supports(app, image.DISPLAY_REVISION):
+            raise Error(f"{app.name} was installed on an older image that cannot show windows; "
+                        f"reinstall it: {reinstall_hint(app)}")
+    use_xephyr = not x11_mode and xephyr_wanted(args.xephyr, app)
     debug(f"run {args.name}: ready to start the VM")
     transport = transport_wanted(args.transport, app)
+    display_size = xephyr_size_wanted(args.xephyr_size, app)    # before anything starts: it may refuse
+    qemu_flags = qemu_flags_wanted(args.qemu_flags, app)
+    if qemu_flags:
+        log(f"extra QEMU flags: {shlex.join(qemu_flags)}")
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
+        stack.enter_context(sidecars(sidecar_commands(app.setting("sidecar"))))
         forwards, env = [], {}
-        if args.hostrun_ask_unknown and args.hostrun is False:
-            raise Error("--hostrun-ask-unknown and --no-hostrun contradict each other")
-        # --hostrun-ask-unknown implies hostrun: the host's hostrun socket, forwarded into the VM
-        if hostrun_wanted(True if args.hostrun_ask_unknown else args.hostrun, app):
-            server = hostrun_server(app.name, ask_unknown=args.hostrun_ask_unknown)
+        ask_unknown = args.hostrun_ask_unknown or args.ask_gui
+        if ask_unknown and args.hostrun is False:
+            raise Error("--ask-gui/--hostrun-ask-unknown and --no-hostrun contradict each other")
+        # Asking implies hostrun: the host's hostrun socket, forwarded into the VM.
+        if hostrun_wanted(True if ask_unknown else args.hostrun, app):
+            server = hostrun_server(app.name, ask_unknown=ask_unknown, ask_gui=args.ask_gui)
             forwards.append((HOSTRUN_GUEST_SOCKET, str(stack.enter_context(server))))
             env["HOSTRUN_SOCKET"] = HOSTRUN_GUEST_SOCKET
         if dbus_names:   # a filtered proxy of the host's session bus: only these services
             forwards.append((dbus.GUEST_SOCKET, str(stack.enter_context(dbus.dbus_proxy(dbus_names)))))
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus.GUEST_SOCKET}"
+        if x11_mode:     # the filter's socket is the guest's display :0, in place of Xephyr's
+            log_path = app.directory / "x11.log"
+            forwards.append((GUEST_X_SOCKET, str(stack.enter_context(
+                x11_launch.filter_running(x11_mode, log_path, **x11_window_options(app))))))
+            env["DISPLAY"] = ":0"
+            log(f"windows go through the X11 filter ({x11_mode}); what it refuses is logged in {log_path}")
         with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
                      cpus=args.cpus, shares=[s for s in (config, here) if s],
-                     transport=transport, boot=direct_boot(args.direct_boot, app, transport)) as machine:
+                     transport=transport, boot=direct_boot(args.direct_boot, app, transport),
+                     qemu_flags=qemu_flags) as machine:
             machine.wait_ready()
             machine.mount_shares()
             if args.in_terminal:      # already in a window on the host: the program gets its terminal
-                if xephyr_wanted(args.xephyr, app):
-                    return run_with_display(machine, argv, app.name, tty=True, forwards=forwards, env=env)
+                if use_xephyr:
+                    return run_with_display(machine, argv, app.name, tty=True, forwards=forwards, env=env,
+                                            size=display_size)
                 return machine.run(argv, user=GUEST_USER, tty=True, env=env, forwards=forwards)
             if vm_emulator:
                 if not sys.stdin.isatty():
                     log("this app runs in a terminal window, so standard input is not passed to it")
                 return run_with_display(machine, vm_emulator_command(argv, app.name), app.name,
                                         forwards=forwards, env=env)
-            if xephyr_wanted(args.xephyr, app):
-                return run_with_display(machine, argv, app.name, tty=args.shell, forwards=forwards, env=env)
+            if use_xephyr:
+                return run_with_display(machine, argv, app.name, tty=args.shell, forwards=forwards, env=env,
+                                        size=display_size)
             return machine.run(argv, user=GUEST_USER, tty=args.shell, env=env, forwards=forwards)
 
 
@@ -459,7 +584,7 @@ def run_podman(args, app, argv):
     """Run in a fresh container (the podman backend), under the same jail rules as a VM run: no network unless
     allowed, a read-only root, and only your ~/.config/<app> and (with mount-cwd) the current directory shared."""
     unsupported = [flag for flag in ("--dbus", "--hostrun", "--hostrun-ask-unknown", "--xephyr", "--vm-emulator",
-                                     "--host-emulator", "--transport")
+                                     "--host-emulator", "--transport", "--qemu-flags")
                    if getattr(args, flag[2:].replace("-", "_"), None)]
     if unsupported:
         raise Error(f"{', '.join(unsupported)} needs a VM, and {app.name} is a podman app")
@@ -467,18 +592,23 @@ def run_podman(args, app, argv):
     here = [share for share in mounts if share.tag == "cwd"]
     if here:
         log(f"mounting {here[0].host} {'read-only' if here[0].readonly else 'read-write'} in the container")
+    extra_flags = podman_flags_wanted(getattr(args, "podman_flags", None), app)
+    if extra_flags:
+        log(f"extra podman flags: {shlex.join(extra_flags)}")
     mode = args.x11 if args.x11 is not None else app.setting("x11")
     with contextlib.ExitStack() as stack:
+        stack.enter_context(sidecars(sidecar_commands(app.setting("sidecar"))))
         env = {}
         if mode in x11_launch.MODES:
             log_path = app.directory / "x11.log"
-            socket_path = stack.enter_context(x11_launch.filter_running(mode, log_path))
+            socket_path = stack.enter_context(x11_launch.filter_running(mode, log_path, **x11_window_options(app)))
             mounts.append(Share(socket_path, "x11", CONTAINER_X_SOCKET))     # the only way to the display
             env["DISPLAY"] = ":0"
             log(f"windows go through the X11 filter ({mode}); what it refuses is logged in {log_path}")
         command = podman.run_command(app.name, argv or ["sh"], net=net_wanted(args.net, app), memory=args.memory,
                                      cpus=args.cpus, mounts=mounts, workdir=here[0].mountpoint if here else None,
-                                     tty=sys.stdin.isatty() and sys.stdout.isatty(), env=env)
+                                     tty=sys.stdin.isatty() and sys.stdout.isatty(), env=env,
+                                     extra_flags=extra_flags)
         debug(f"run {app.name}: {shlex.join(command)}")
         return subprocess.run(command).returncode
 
@@ -504,14 +634,34 @@ def install_script(allow_build):
             f'pip --python "$V/bin/python" install --no-input --disable-pip-version-check {only}"$@"\n')
 
 
-def exec_script(python_path, cwd, venv):
-    """Run in the VM for the command itself: the venv's programs first, the project's source importable."""
+XVFB_PACKAGES = ["xvfb", "xdotool", "imagemagick"]   # what --xvfb adds: the server, keys and clicks, screenshots
+XVFB_DISPLAY = ":1"
+DEFAULT_XVFB_SIZE = "1280x800"
+
+
+def exec_script(python_path, cwd, venv, xvfb=None):
+    """Run in the VM for the command itself: the venv's programs first, the project's source importable.
+    With `xvfb` (WIDTHxHEIGHT), an Xvfb of that size is started first and DISPLAY points at it, and it is stopped
+    when the command ends."""
     lines = []
     if venv:
         lines.append('export PATH="$HOME/venv/bin:$PATH"')
     if python_path:
         lines.append(f"export PYTHONPATH={shlex.quote(':'.join(python_path))}")
-    lines += [f"cd {shlex.quote(cwd)} 2>/dev/null || cd", 'exec "$@"']
+    lines.append(f"cd {shlex.quote(cwd)} 2>/dev/null || cd")
+    if not xvfb:
+        return "\n".join(lines + ['exec "$@"'])
+    socket = f"/tmp/.X11-unix/X{XVFB_DISPLAY[1:]}"
+    lines += [
+        f'Xvfb {XVFB_DISPLAY} -screen 0 {xvfb}x24 -nolisten tcp >"$HOME/xvfb.log" 2>&1 &',
+        "xvfb=$!",
+        f"export DISPLAY={XVFB_DISPLAY}",
+        f"n=0; while [ ! -S {socket} ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done",
+        f'[ -S {socket} ] || {{ echo "pip-vm: Xvfb did not start:" >&2; cat "$HOME/xvfb.log" >&2; exit 1; }}',
+        '"$@"',
+        "status=$?",
+        'kill "$xvfb" 2>/dev/null',
+        'exit "$status"']
     return "\n".join(lines)
 
 
@@ -532,6 +682,8 @@ def exec_run(args):
         elif args.project:
             raise Error(f"{directory} has no pyproject.toml")
     requirements = projects.check_requirements((project.requirements(args.extra) if project else []) + list(args.with_))
+    xvfb = check_xephyr_size(args.xvfb) if args.xvfb else None
+    packages = image.check_packages(list(args.apk) + (XVFB_PACKAGES if xvfb else []))
     shares = [Share(project.directory, "src", str(project.directory), True)] if project else []
     chosen = []
     for number, text in enumerate(args.share):
@@ -539,7 +691,7 @@ def exec_run(args):
         chosen.append(Share(path, f"share{number}", str(path), readonly))
     shares += chosen
     cwd = chosen[0].mountpoint if chosen else (str(project.directory) if project else GUEST_HOME)
-    base, key = image.ensure_prepared(), image.ensure_key()
+    base, key = image.ensure_extended(packages), image.ensure_key()
     with tempfile.TemporaryDirectory(prefix="pipvm-exec-") as work:
         work = Path(work)
         disk = work / "disk.qcow2"
@@ -555,32 +707,94 @@ def exec_run(args):
                 raise Error("could not install the requirements" + ("" if args.allow_build else
                             "; a package with no wheel for this VM cannot be installed this way. --allow-build lets "
                             "it build from source, which runs its build code with the network up"))
-        with Machine(disk, work / "run-logs", key=key, net=args.net, snapshot=True, memory=args.memory,
+        flags = qemu_flags_wanted(args.qemu_flags, None)
+        with Machine(disk, work / "run-logs", key=key, net=args.net, snapshot=True, memory=args.memory, qemu_flags=flags,
                      cpus=args.cpus, shares=shares) as machine:
             machine.wait_ready()
             machine.mount_shares()
-            script = exec_script(project.python_path() if project else [], cwd, bool(requirements))
+            script = exec_script(project.python_path() if project else [], cwd, bool(requirements), xvfb)
             return machine.run(["sh", "-c", script, "sh", *command], tty=args.tty)
+
+
+def qemu_flags_wanted(flag, app):
+    """The extra QEMU arguments of this run: --qemu-flags, else the app's saved setting, else none. The text is
+    split the way a shell would, and the words are given to QEMU as they are."""
+    text = flag if flag is not None or app is None else app.setting("qemu-flags")
+    if not text:
+        return []
+    try:
+        return shlex.split(text)
+    except ValueError as error:
+        raise Error(f"the QEMU flags {text!r} cannot be split into words: {error}")
+
+
+def podman_flags_wanted(flag, app):
+    """The extra `podman run` arguments of this run: --podman-flags, else the app's saved setting, else none. The
+    text is split the way a shell would, and the words are given to podman as they are."""
+    text = flag if flag is not None or app is None else app.setting("podman-flags")
+    if not text:
+        return []
+    try:
+        return shlex.split(text)
+    except ValueError as error:
+        raise Error(f"the podman flags {text!r} cannot be split into words: {error}")
 
 
 def set_setting(args):
     app = apps.get(args.name)
     if args.setting not in SETTINGS:
         raise Error(f"unknown setting {args.setting!r}; the settings are: " + ", ".join(SETTINGS))
-    if args.setting == "x11" and app.backend != "podman":
-        raise Error(f"x11 is for podman apps; {app.name} is a VM app and shows its windows through Xephyr "
-                    f"(pip-vm set {app.name} xephyr on)")
+    if args.setting == "xephyr-size":
+        if app.backend == "podman":
+            raise Error(f"xephyr-size needs a VM, and {app.name} is a podman app")
+        size = None if args.value == "default" else check_xephyr_size(args.value)
+        app.set_setting("xephyr-size", size)
+        log(f"{app.name}: the Xephyr screen is now {size or DEFAULT_XEPHYR_SIZE}")
+        return 0
+    if args.setting == "qemu-flags":
+        if app.backend == "podman":
+            raise Error(f"qemu-flags needs a VM, and {app.name} is a podman app")
+        text = None if args.value == "default" else args.value
+        qemu_flags_wanted(text, app)    # refuse text that does not split, before it is saved
+        app.set_setting("qemu-flags", text)
+        log(f"{app.name}: QEMU flags are now {text if text else 'none'}")
+        return 0
+    if args.setting == "podman-flags":
+        if app.backend != "podman":
+            raise Error(f"podman-flags needs a podman app, and {app.name} is a VM")
+        text = None if args.value == "default" else args.value
+        podman_flags_wanted(text, app)    # refuse text that does not split, before it is saved
+        app.set_setting("podman-flags", text)
+        log(f"{app.name}: podman flags are now {text if text else 'none'}")
+        return 0
+    if args.setting == "sidecar":
+        commands = None if args.value == "default" else [args.value]
+        sidecar_commands(commands)
+        app.set_setting("sidecar", commands)
+        log(f"{app.name}: sidecars are now {commands or 'none'}")
+        return 0
     if app.backend == "podman" and args.setting in podman.UNSUPPORTED_SETTINGS:
         raise Error(f"{args.setting} needs a VM, and {app.name} is a podman app")
+    if args.setting == "x11-window":
+        classes = x11_launch.window_classes(args.value) if args.value not in ("off", "default") else []
+        app.set_setting("x11-window", ",".join(classes) or None)
+        log(f"{app.name}: x11-window is now {','.join(classes) or 'off'}")
+        return 0
     values = {"transport": TRANSPORT_VALUES, "mount-cwd": MOUNT_VALUES, "x11": X11_VALUES}.get(args.setting, VALUES)
     if args.value not in values:
         raise Error(f"{args.setting} can be: " + ", ".join(values))
     app.set_setting(args.setting, values[args.value])
     log(f"{app.name}: {args.setting} is now {args.value}")
-    if args.setting == "x11" and values[args.value] and not app.info().get("gui"):
+    if args.setting == "x11" and values[args.value] and app.backend == "podman" and not app.info().get("gui"):
         log(f"{app.name} was installed without Tk, which a program with windows needs: "
             f"{reinstall_hint(app)} puts it in")
     return 0
+
+
+def x11_window_options(app):
+    """Extra arguments for filter_running: the classes the app may draw inside (its x11-window setting), if any."""
+    classes = x11_launch.window_classes(app.setting("x11-window"))
+    return {"classes": classes} if classes else {}
 
 
 def hostrun_policy_hint(name):
@@ -634,8 +848,18 @@ def info(args):
     print(f"backend\t{app.backend}")
     print(f"net\t{'on' if net_wanted(None, app) else 'off'}")
     print(f"hostrun\t{'on' if hostrun_wanted(None, app) else 'off'}")
+    if app.setting("qemu-flags"):
+        print(f"qemu-flags\t{app.setting('qemu-flags')}")
+    if app.setting("podman-flags"):
+        print(f"podman-flags\t{app.setting('podman-flags')}")
+    for command in app.setting("sidecar") or []:
+        print(f"sidecar\t{command}")
+    if app.setting("xephyr-size"):
+        print(f"xephyr-size\t{app.setting('xephyr-size')}")
     print(f"mount-cwd\t{app.setting('mount-cwd') or 'off'}")
     print(f"x11\t{app.setting('x11') or 'off'}")
+    if app.setting("x11-window"):
+        print(f"x11-window\t{app.setting('x11-window')}")
     print(f"policy\t{path} ({'no file' if text is None else str(policy_rule_count(text)) + ' rules'})")
     return 0
 
@@ -718,6 +942,22 @@ def parser():
     installer.add_argument("--hostrun", action="store_true",
                            help="Let the app ask the host to run commands your policy allows (needs pip-vm-hostrun "
                                 "on the host). Remembered. Change it later with `pip-vm set NAME hostrun on|off`")
+    installer.add_argument("--sidecar", metavar="COMMAND", action="append", default=[],
+                           help="Start this host command alongside each run, as you (not in the jail). Repeatable. "
+                                "It is sent SIGTERM and waited for when the app exits. Saved with the app; "
+                                "change it with `pip-vm set NAME sidecar COMMAND`, or default to remove it")
+    installer.add_argument("--qemu-flags", metavar="FLAGS",
+                           help="Extra QEMU command-line arguments for every run of this app, as one quoted string, "
+                                "added as they are (write --qemu-flags='-flag ...' with an equals sign), for example "
+                                "a USB device to pass through. They run with your privileges, so they can undo the "
+                                "jail's limits. Remembered. Change it later with "
+                                "`pip-vm set NAME qemu-flags -- '-flag ...'`")
+    installer.add_argument("--podman-flags", metavar="FLAGS",
+                           help="With --podman: extra `podman run` arguments for every run of this app, as one "
+                                "quoted string, added as they are (write --podman-flags='--flag ...' with an equals "
+                                "sign), for example '--device /dev/bus/usb/001/010' to pass a USB device through. "
+                                "They run with your privileges, so they can undo the jail's limits. Remembered. "
+                                "Change it later with `pip-vm set NAME podman-flags -- '--flag ...'`")
     installer.add_argument("--podman", action="store_true",
                            help="Install into a podman container image instead of a VM disk, and run the app in a "
                                 "fresh locked-down container each time (no network unless allowed, a read-only root, "
@@ -733,7 +973,8 @@ def parser():
     installer.add_argument("--mount-cwd-rw", dest="mount_cwd", action="store_const", const="rw",
                            help="Like --mount-cwd, but read-write: the program can change your files there")
     installer.add_argument("--x11", choices=x11_launch.MODES, default=None, metavar="MODE",
-                           help="With --podman: show the app's windows on your display through the X11 filter. "
+                           help="Show the app's windows on your display through the X11 filter (for a VM app, "
+                                "instead of in Xephyr). "
                                 "own-only: it may use only its own windows, and cannot read keys or the clipboard. "
                                 "Add what it may also do, joined by +: geometry (read other windows' positions and "
                                 "sizes), clipboard (read what you copied), primary (read what you highlighted); one "
@@ -774,17 +1015,33 @@ def parser():
                              "read-write, or not at all) and start the program there. Without this, the app's saved "
                              "setting is used (see `pip-vm set`, `install --mount-cwd`), and then the default: off")
     runner.add_argument("--x11", choices=["off", *x11_launch.MODES], default=None, metavar="MODE",
-                        help="Podman apps: show the program's windows through the X11 filter, or not (off). One of: "
+                        help="Show the program's windows through the X11 filter (a VM app: instead of in Xephyr), "
+                             "or not (off). One of: "
                              f"off, {', '.join(x11_launch.MODES)} (see `pip-vm install --x11`). Without this, the "
                              "app's saved setting is used (see `pip-vm set`), and then the default: off")
     runner.add_argument("--hostrun", action=argparse.BooleanOptionalAction, default=None,
                         help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
                              "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "
                              "setting is used (see `pip-vm set`), and then the default: off")
+    runner.add_argument("--qemu-flags", metavar="FLAGS",
+                        help="This run only: extra QEMU command-line arguments, as one quoted string, added as they "
+                             "are (for example a USB device to pass through). Write --qemu-flags='-flag ...' with an "
+                             "equals sign, so that a value starting with a dash is not taken for an option. They run "
+                             "with your privileges and can undo the jail's limits. Without this, the app's saved "
+                             "setting is used (`pip-vm set NAME qemu-flags -- '-flag ...'`)")
+    runner.add_argument("--podman-flags", metavar="FLAGS",
+                        help="This run only, for a podman app: extra `podman run` arguments, as one quoted string, "
+                             "added as they are (for example a USB device to pass through). Write "
+                             "--podman-flags='--flag ...' with an equals sign. They run with your privileges and can "
+                             "undo the jail's limits. Without this, the app's saved setting is used "
+                             "(`pip-vm set NAME podman-flags -- '--flag ...'`)")
     runner.add_argument("--hostrun-ask-unknown", action="store_true",
                         help="This run only: ask you about a command no policy rule matches (they are refused "
                              "otherwise), and let the program propose a policy, which is shown to you whole. "
                              "Implies --hostrun")
+    runner.add_argument("--ask-gui", action="store_true",
+                        help="This run only: ask about unknown hostrun commands and proposed policies in a "
+                             "scrollable Tkinter popup instead of the terminal. Implies --hostrun-ask-unknown")
     runner.add_argument("--dbus", metavar="SERVICE", action="append", default=[],
                         help="This run only: let the program call this host session D-Bus service, through a "
                              "filtering proxy (repeat for more services; needs xdg-dbus-proxy)")
@@ -801,6 +1058,10 @@ def parser():
     runner.add_argument("--config", action=argparse.BooleanOptionalAction, default=None,
                         help="Let the program read and write your ~/.config/<app>, or not. Without this, the app's "
                              "saved setting is used (see `pip-vm set`), and then the default: on")
+    runner.add_argument("--xephyr-size", metavar="WxH",
+                        help="This run only: the size of the Xephyr screen, for example 480x64 for a small overlay. "
+                             "Without this, the app's saved setting is used (`pip-vm set NAME xephyr-size 480x64`), "
+                             "and then 640x400")
     runner.add_argument("--xephyr", action=argparse.BooleanOptionalAction, default=None,
                         help="Show the program's windows in a lazily started Xephyr window, or not. "
                              "Without this, the app's saved setting is used (see `pip-vm set`), and then the default: on")
@@ -827,6 +1088,19 @@ def parser():
     executor.add_argument("--net", action="store_true", help="give the command (not the install) internet access")
     executor.add_argument("--allow-build", action="store_true",
                           help="let packages without a wheel be built from source: runs their build code, with the network up")
+    executor.add_argument("--qemu-flags", metavar="FLAGS",
+                          help="Extra QEMU command-line arguments for the machine that runs the command, as one quoted "
+                               "string, added as they are (write --qemu-flags='-flag ...' with an equals sign). They "
+                               "run with your privileges and can undo the jail's limits")
+    executor.add_argument("--apk", action="append", default=[], metavar="PKG",
+                          help="also have this Alpine package in the VM (repeatable). The first time, a new image is "
+                               "made from the usual one with the packages added, using the internet; it is kept, "
+                               "one for each set of packages")
+    executor.add_argument("--xvfb", nargs="?", const=DEFAULT_XVFB_SIZE, metavar="WIDTHxHEIGHT",
+                          help="give the command a display of its own: an Xvfb in the VM (default "
+                               f"{DEFAULT_XVFB_SIZE}), with DISPLAY set, and xdotool (keys and clicks) and "
+                               "imagemagick (`import -window root shot.png`) to drive and photograph it. Adds "
+                               f"{', '.join(XVFB_PACKAGES)} to the image like --apk. It never touches your own display")
     executor.add_argument("-t", "--tty", action="store_true", help="give the command a terminal")
     sizes(executor)
     executor.add_argument("args", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
@@ -840,8 +1114,9 @@ def parser():
                             description="Settings: " + "; ".join(f"{key}: {text}" for key, text in SETTINGS.items()))
     setter.add_argument("name")
     setter.add_argument("setting", choices=sorted(SETTINGS))
-    setter.add_argument("value", choices=sorted({*VALUES, *TRANSPORT_VALUES, *MOUNT_VALUES, *X11_VALUES}),
+    setter.add_argument("value",
                         help="on, off or default (forget the saved value); for transport: net, serial or default; "
+                             "for qemu-flags and podman-flags: the flags as one quoted string, or default; "
                              "for mount-cwd: ro, rw or off; for x11: off or a mode such as own-only or "
                              "geometry+clipboard (see `install --x11`)")
     reinstaller = sub.add_parser(

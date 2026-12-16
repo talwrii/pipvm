@@ -7,6 +7,7 @@ import sys
 
 from . import guard
 from . import protocol as P
+from . import windowclass
 from .describe import Session, Shared, detail, note_property, request_name, summarise
 from .xauth import COOKIE, find_cookie
 
@@ -77,9 +78,13 @@ class Prompter:
 
 
 class Proxy:
-    def __init__(self, display, rules, prompter=None, fail_new=False, verbose=False, own_only=False):
+    def __init__(self, display, rules, prompter=None, fail_new=False, verbose=False, own_only=False,
+                 window_classes=()):
         """own_only: the guard decides (see guard.py). A request that names only the client's own resources is
-        passed on; anything else is refused unless an allow rule for its tagged subject says otherwise."""
+        passed on; anything else is refused unless an allow rule for its tagged subject says otherwise.
+        window_classes: with own_only, classes (WM_CLASS names, any case) of other programs' windows that the client
+        may put its own windows in, and watch the resizes of: nothing else about them."""
+        self.window_classes = {name.lower() for name in window_classes}
         self.display, self.rules, self.prompter = display, rules, prompter
         self.fail_new, self.verbose, self.own_only = fail_new, verbose, own_only
         self.refused = set()                   # (app, subject) already reported, so a loop does not flood the log
@@ -92,6 +97,22 @@ class Proxy:
         print(f"x11-approve-proxy: {message}", file=sys.stderr, flush=True)
 
     # --- the decision -------------------------------------------------------------------
+
+    async def trusted_windows(self, sess, op, req):
+        """The foreign windows this request names, in a place where one is allowed, whose class is on the list. Asked
+        of the server each time the request comes, so the answer is never older than the request."""
+        found = set()
+        try:
+            candidates = guard.trust_candidates(sess.wire, op, req)
+        except struct.error:
+            return found
+        for ident in candidates:
+            if sess.ids.kind(ident) != "foreign":
+                continue
+            names = await windowclass.window_class(connect_display, self.display, self.cookie, ident)
+            if names and any(name.lower() in self.window_classes for name in names):
+                found.add(ident)
+        return found
 
     def guarded(self, sess, op, req, subject):
         """own_only: the guard's verdict, then an `allow` rule for the tagged subject as the one way round it."""
@@ -202,6 +223,7 @@ class Proxy:
         if self.own_only:
             sess.ids = guard.parse_setup(wire, body)          # a ValueError ends the connection: fail closed
             sess.pixmaps = set()
+            sess.ids.confined = bool(self.window_classes)     # given windows to draw in: it makes none of its own
         seq = P.SequenceMap()
         pending = {}                                          # client seq -> (kind, value)
         state = {"bigreq": False, "barriers": {}}
@@ -233,12 +255,16 @@ class Proxy:
                 rname = request_name(sess, op, req)
                 extra_detail = detail(sess, op, req)
                 subject = f"{sess.app}/{rname}" + (f":{extra_detail}" if extra_detail else "")
+                if self.own_only and self.window_classes:
+                    sess.ids.trusted = await self.trusted_windows(sess, op, req)
                 allowed = (self.guarded(sess, op, req, subject) if self.own_only
                            else await self.approve(sess, subject, summarise(sess, op, req), cseq))
                 if allowed:
                     sw.write(raw)
                     seq.forwarded()
                     self.after_forward(sess, op, req, cseq, pending, state)
+                elif self.own_only and op in guard.QUIET_REFUSALS:
+                    pass                                      # no reply is owed, so send nothing (see guard.py)
                 else:
                     if op == 98:                              # QueryExtension: "not present"
                         answer = P.make_no_extension_reply(wire, cseq & 0xFFFF)
@@ -264,6 +290,8 @@ class Proxy:
             pending[cseq] = ("atomname", w.u32(req, 4))
         elif op == 98:
             pending[cseq] = ("extension", req[8:8 + w.u16(req, 4)].decode("latin-1"))
+        elif op == 99 and self.own_only:
+            pending[cseq] = ("extensions", None)
         elif op == 18:
             note_property(sess, req)
         elif op >= 128 and self.shared.extensions.get(op) == P.BIG_REQUESTS and req[1] == 0:
@@ -285,7 +313,13 @@ class Proxy:
                     cseq = seq.client_number(wire.u16(msg, 2))
                     msg[2:4] = wire.pack16(cseq)
                 if cseq is not None and msg[0] in (0, 1):
-                    self.learn(sess, wire, msg, pending.pop(cseq, None))
+                    what = pending.pop(cseq, None)
+                    if what and what[0] == "extensions" and msg[0] == 1:
+                        # list only what the guard lets through: a client that is told an extension exists
+                        # and then that it is "not present" may not cope (python-xlib does not)
+                        msg = P.make_extension_list_reply(wire, cseq & 0xFFFF, [
+                            name for name in P.extension_names(msg) if name in guard.EXTENSIONS])
+                    self.learn(sess, wire, msg, what)
                 cw.write(bytes(msg))
                 await cw.drain()
         finally:

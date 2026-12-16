@@ -53,6 +53,61 @@ def command_approver(command):
     return approve
 
 
+def gui_approver(shown, argv, heading=None):
+    """Show the entire command or proposed policy in a scrollable Tk dialog; closing denies."""
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except ImportError as error:
+        raise OSError(f"Tkinter is unavailable: {error}") from error
+    try:
+        root = tk.Tk()
+    except tk.TclError as error:
+        raise OSError(f"could not open approval dialog: {error}") from error
+    answer = "no"
+    try:
+        root.title("Hostrun approval")
+        width = min(1000, root.winfo_screenwidth() - 40)
+        height = min(700, root.winfo_screenheight() - 80)
+        root.geometry(f"{width}x{height}+{(root.winfo_screenwidth() - width) // 2}"
+                      f"+{(root.winfo_screenheight() - height) // 2}")
+        frame = ttk.Frame(root, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=heading or "The jail asks to run this command on the host:", wraplength=width - 40).pack(anchor="w", pady=(0, 8))
+        content = ttk.Frame(frame)
+        content.pack(fill="both", expand=True)
+        text = tk.Text(content, wrap="none", font="TkFixedFont")
+        vertical = ttk.Scrollbar(content, orient="vertical", command=text.yview)
+        horizontal = ttk.Scrollbar(content, orient="horizontal", command=text.xview)
+        text.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        text.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        content.rowconfigure(0, weight=1)
+        content.columnconfigure(0, weight=1)
+        text.insert("1.0", shown)
+        text.configure(state="disabled")
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(10, 0))
+
+        def choose(value):
+            nonlocal answer
+            answer = value
+            root.destroy()
+
+        ttk.Button(buttons, text="Deny", command=lambda: choose("no")).pack(side="right")
+        ttk.Button(buttons, text="Approve once" if argv is not None else "Replace policy",
+                   command=lambda: choose("once")).pack(side="right", padx=(0, 8))
+        root.bind("<Escape>", lambda event: choose("no"))
+        root.mainloop()
+    finally:
+        try:
+            root.destroy()
+        except tk.TclError:  # the button already destroyed the window
+            pass
+    return answer
+
+
 class Server:
     def __init__(self, name, *, approver=tty_approver, policy_file=None, timeout=300, directory=None,
                  ask_unknown=False, log=None):

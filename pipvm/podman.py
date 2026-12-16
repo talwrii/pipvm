@@ -25,7 +25,7 @@ GUI_INSTALL = ("apt-get update && apt-get install -y --no-install-recommends pyt
                "fonts-dejavu-core && rm -rf /var/lib/apt/lists/*")
 GUEST_HOME = "/home/pipvm"
 BIN = "/opt/bin"           # pipx links the package's commands here
-UNSUPPORTED_SETTINGS = ("xephyr", "vm-emulator", "host-emulator", "hostrun", "transport")
+UNSUPPORTED_SETTINGS = ("xephyr", "vm-emulator", "host-emulator", "hostrun", "transport", "qemu-flags", "xephyr-size")
 SOURCE_IGNORE = (".git", ".lake", ".venv", "__pycache__", "*.egg-info", "build", "dist", "node_modules")
 
 
@@ -130,9 +130,11 @@ def build(app_name, base, spec, source=None, gui=False, setup_commands=(), setup
     return listing.stdout.split()
 
 
-def run_command(app_name, argv, *, net, memory, cpus, mounts=(), workdir=None, tty=False, env=None):
+def run_command(app_name, argv, *, net, memory, cpus, mounts=(), workdir=None, tty=False, env=None,
+                extra_flags=()):
     """The podman command line for one run. `mounts` are Share-like (host, mountpoint, readonly);
-    `env` is extra environment for the program."""
+    `env` is extra environment for the program; `extra_flags` are yours, added to `podman run` as they are
+    (for example --device), after pip-vm's own, so they can undo the jail's limits."""
     command = [podman(), "run", "--rm", "--interactive"]
     if tty:
         command.append("--tty")
@@ -151,6 +153,7 @@ def run_command(app_name, argv, *, net, memory, cpus, mounts=(), workdir=None, t
         command += ["--volume", f"{mount.host}:{mount.mountpoint}:{'ro' if mount.readonly else 'rw'}"]
     if workdir:
         command += ["--workdir", workdir]
+    command += [str(flag) for flag in extra_flags]
     return command + [image_name(app_name), *argv]
 
 

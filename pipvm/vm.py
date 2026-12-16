@@ -43,9 +43,11 @@ class Machine:
     """
 
     def __init__(self, disk, logs, *, key, net=False, snapshot=False, seed=None, memory="1G", cpus=2, shares=(),
-                 transport="net", boot=None):
+                 transport="net", boot=None, qemu_flags=()):
         # boot: (kernel, initramfs, command line) to start the kernel directly, skipping the bootloader
+        # qemu_flags: extra QEMU arguments, added last and as they are. They are yours, so they can undo the jail.
         self.boot = boot
+        self.qemu_flags = [str(flag) for flag in qemu_flags]
         if transport not in TRANSPORTS:
             raise Error(f"unknown transport {transport!r}: use one of {', '.join(TRANSPORTS)}")
         self.transport = transport
@@ -111,7 +113,7 @@ class Machine:
             # security_model=none: files the guest makes belong to you, and the guest user has your uid.
             cmd += ["-virtfs", f"local,path={share.host},mount_tag={share.tag},security_model=none,id={share.tag}"
                                + (",readonly=on" if share.readonly else "")]
-        return cmd
+        return cmd + self.qemu_flags
 
     def mount_shares(self):
         """Mount the shared host directories in the guest. Done as root, once ssh is up."""

@@ -4,7 +4,7 @@ import sys
 
 from .client import run
 from .common import Denied, HostrunError
-from .server import Server, command_approver, tty_approver
+from .server import Server, command_approver, gui_approver, tty_approver
 
 
 def client_main(argv=None):
@@ -35,10 +35,13 @@ def server_parser():
     sub = parser.add_subparsers(dest="cmd", required=True)
     serve = sub.add_parser("serve", help="listen on the jail's own socket, $XDG_RUNTIME_DIR/pip-vm-hostrun/NAME/")
     serve.add_argument("name", help="the tool or jail name")
-    serve.add_argument("--approve-cmd", metavar="COMMAND", default=os.environ.get("HOSTRUN_APPROVE_CMD") or None,
-                       help="ask by running COMMAND with the exact command line as its argument "
-                            "(exit 0 = allow) instead of asking on this terminal "
-                            "(default: $HOSTRUN_APPROVE_CMD)")
+    approver = serve.add_mutually_exclusive_group()
+    approver.add_argument("--approve-cmd", metavar="COMMAND", default=os.environ.get("HOSTRUN_APPROVE_CMD") or None,
+                          help="ask by running COMMAND with the exact command line as its argument "
+                               "(exit 0 = allow) instead of asking on this terminal "
+                               "(default: $HOSTRUN_APPROVE_CMD)")
+    approver.add_argument("--ask-gui", action="store_true",
+                          help="ask in a scrollable Tkinter popup; closing it denies approval")
     serve.add_argument("--ask-unknown", action="store_true",
                        help="ask about a command no rule matches, and accept a proposed policy "
                             "(by default such a command is refused)")
@@ -56,7 +59,8 @@ def server_main(argv=None):
         if args.cmd == "policy":
             print(Server(args.name).policy_file)
             return 0
-        approver = command_approver(args.approve_cmd) if args.approve_cmd else tty_approver
+        approver = (gui_approver if args.ask_gui else
+                    command_approver(args.approve_cmd) if args.approve_cmd else tty_approver)
         server = Server(args.name, approver=approver, timeout=args.timeout, ask_unknown=args.ask_unknown,
                         log=lambda message: print(message, file=sys.stderr))
         server.bind()

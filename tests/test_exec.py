@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from pipvm import cli, projects
+from pipvm import cli, image, projects
 from pipvm.util import Error
 
 
@@ -81,6 +81,42 @@ class Scripts(unittest.TestCase):
         self.assertIn("cd '/work dir'", script)
         self.assertTrue(script.rstrip().endswith('exec "$@"'))
         self.assertNotIn("venv", cli.exec_script([], "/w", False))
+
+    def test_an_xvfb_is_started_first_pointed_at_and_stopped_after_the_command(self):
+        script = cli.exec_script([], "/w", False, "800x600")
+        lines = script.splitlines()
+        self.assertIn("Xvfb :1 -screen 0 800x600x24 -nolisten tcp", lines[1])
+        self.assertIn("export DISPLAY=:1", script)
+        self.assertLess(script.index("export DISPLAY"), script.index('"$@"'))
+        self.assertNotIn("exec", script.replace("echo", ""))   # it must come back to stop the server
+        self.assertTrue(script.rstrip().endswith('exit "$status"'))
+        self.assertIn('kill "$xvfb"', script)
+
+    def test_without_xvfb_the_command_still_replaces_the_shell(self):
+        self.assertNotIn("Xvfb", cli.exec_script([], "/w", False))
+        self.assertNotIn("Xvfb", cli.exec_script([], "/w", False, None))
+
+
+class Packages(unittest.TestCase):
+    def test_plain_alpine_names_are_kept_sorted_and_without_repeats(self):
+        self.assertEqual(image.check_packages(["xdotool", "mpv", "mpv", "py3-xlib"]),
+                         ["mpv", "py3-xlib", "xdotool"])
+
+    def test_anything_that_is_not_a_plain_name_is_refused(self):
+        for bad in ("--allow-untrusted", "-X", "mpv=1.0", "mpv@testing", "/tmp/x.apk", "a b", "", "A", "mpv\nxdotool"):
+            with self.assertRaises(Error, msg=bad):
+                image.check_packages([bad])
+
+    def test_a_set_of_packages_has_one_image_whatever_the_order_it_was_asked_in(self):
+        one = image.extended_path(image.check_packages(["mpv", "xvfb"]))
+        two = image.extended_path(image.check_packages(["xvfb", "mpv"]))
+        self.assertEqual(one, two)
+        self.assertNotEqual(one, image.extended_path(image.check_packages(["mpv"])))
+        self.assertNotEqual(one, image.prepared_path())
+
+    def test_no_packages_is_the_prepared_image_itself(self):
+        with patch("pipvm.image.ensure_prepared", return_value=Path("/cache/base.qcow2")):
+            self.assertEqual(image.ensure_extended([]), Path("/cache/base.qcow2"))
 
 
 class Exec(unittest.TestCase):

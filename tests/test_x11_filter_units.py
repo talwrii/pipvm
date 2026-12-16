@@ -54,6 +54,14 @@ class FramingTest(unittest.TestCase):
         reply = P.make_no_extension_reply(LE, 9)
         self.assertEqual((len(reply), reply[0], LE.u16(reply, 2), reply[8]), (32, 1, 9, 0))
 
+    def test_extension_lists_are_read_and_rebuilt(self):
+        reply = P.make_extension_list_reply(LE, 5, ["BIG-REQUESTS", "XTEST", "XKEYBOARD"])
+        self.assertEqual((reply[0], reply[1], LE.u16(reply, 2)), (1, 3, 5))
+        self.assertEqual(P.reply_size(reply, LE), len(reply))
+        self.assertEqual(len(reply) % 4, 0)
+        self.assertEqual(P.extension_names(reply), ["BIG-REQUESTS", "XTEST", "XKEYBOARD"])
+        self.assertEqual(P.extension_names(P.make_extension_list_reply(LE, 5, [])), [])
+
     def test_big_endian_clients(self):
         self.assertEqual(P.Wire("B").pack16(1), b"\0\1")
 

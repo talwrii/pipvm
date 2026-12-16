@@ -39,9 +39,15 @@ DEFAULT_EXCEPTIONS = [("allow", "*/GetProperty:RESOURCE_MANAGER@root"),
                       ("allow", "*/GetGeometry@root"),
                       ("allow", "*/GetWindowAttributes@root"),
                       ("allow", "*/ChangeWindowAttributes@root-property-events")]     # Tk, at start-up
-# --allow-geometry: let a program look at where other windows are and how big (not their contents or names).
-GEOMETRY_EXCEPTIONS = [("allow", f"*/{request}@*")
-                       for request in ("GetGeometry", "QueryTree", "TranslateCoordinates", "GetWindowAttributes")]
+# --allow-geometry: let a program find other windows and see where they are and how big (not their contents or
+# titles): the list of windows, which one has focus, their WM_CLASS (which program each is), and where the pointer is.
+# QueryPointer also tells it which modifier keys (shift, ctrl...) are held, but no other keys.
+GEOMETRY_EXCEPTIONS = ([("allow", f"*/{request}@*")
+                        for request in ("GetGeometry", "QueryTree", "TranslateCoordinates", "GetWindowAttributes")]
+                       + [("allow", "*/GetProperty:_NET_CLIENT_LIST@root"),
+                          ("allow", "*/GetProperty:_NET_ACTIVE_WINDOW@root"),
+                          ("allow", "*/GetProperty:WM_CLASS@foreign"),
+                          ("allow", "*/QueryPointer@root")])
 
 
 # --allow-clipboard-read / --allow-primary-read: let a program read (never write) what you copied / highlighted.
@@ -58,7 +64,8 @@ async def run(args):
                           + (CLIPBOARD_READ_EXCEPTIONS if args.allow_clipboard_read else [])
                           + (PRIMARY_READ_EXCEPTIONS if args.allow_primary_read else []))
     prompter = None if (args.fail_new or args.own_only) else Prompter()
-    proxy = Proxy(args.display, rules, prompter, args.fail_new, args.verbose, own_only=args.own_only)
+    proxy = Proxy(args.display, rules, prompter, args.fail_new, args.verbose, own_only=args.own_only,
+                  window_classes=args.allow_window_class)
     try:
         _, w = await connect_display(args.display)
         w.close()
@@ -92,7 +99,15 @@ def main(argv=None):
                              "pixmaps, cannot read keys or the clipboard, and gets only a short list of extensions. "
                              "A refusal is logged with the rule that would allow it (see guard.py)")
     parser.add_argument("--allow-geometry", action="store_true",
-                        help="with --own-only: let programs read the position and size of other windows")
+                        help="with --own-only: let programs find other windows (the window list, the focused "
+                             "window, each one's WM_CLASS) and read their position and size, and where the pointer "
+                             "is and which modifier keys are held")
+    parser.add_argument("--allow-window-class", action="append", default=[], metavar="CLASS",
+                        help="with --own-only: let programs put windows of their own inside other programs' windows "
+                             "whose WM_CLASS (instance or class, any case) is CLASS, and watch those windows' "
+                             "resizes, so as to draw on them. Nothing else about such a window: not its pixels, "
+                             "input or properties, and not moving, mapping or destroying it. Repeatable. To find the "
+                             "windows at all it needs --allow-geometry as well")
     parser.add_argument("--allow-clipboard-read", action="store_true",
                         help="with --own-only: let programs read the CLIPBOARD selection (what you copied), "
                              "never write it")
@@ -105,6 +120,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.listen == args.display:
         parser.error("--listen and --display are the same display")
+    if args.allow_window_class and not args.own_only:
+        parser.error("--allow-window-class needs --own-only")
     try:
         asyncio.run(run(args))
     except KeyboardInterrupt:
