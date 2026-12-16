@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pip-vm"
-version = "1.0.0"
+version = "1.1.0"
 description = "Like pipx, but each installed program runs in a throwaway virtual machine"
 readme = "README.md"
 requires-python = ">=3.9"
