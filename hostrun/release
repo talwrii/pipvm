@@ -28,6 +28,13 @@ else
     VERSION=$(python3 setup.py --version)
 fi
 
+# Already released (this version has a tag): nothing to do. Lets pip-vm's own release script always run this one.
+if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+    echo "Version $VERSION is already released (the tag exists): nothing to do"
+    ssh -o ControlPath="$CONTROL_PATH" -O exit git@github.com 2>/dev/null || true
+    exit 0
+fi
+
 git tag "$VERSION"
 git push --tags
 

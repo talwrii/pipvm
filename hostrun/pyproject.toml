@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pip-vm-hostrun"
-version = "0.3.0"
+version = "0.4.0"
 description = "Run commands on the host from inside a jail (a VM or container), through one unix socket, with a policy and your approval"
 readme = "README.md"
 requires-python = ">=3.9"

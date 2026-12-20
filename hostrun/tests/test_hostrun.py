@@ -77,6 +77,38 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(policy.decide(rules, ["echo", "a", "b"]), "deny")   # no `...`
         self.assertEqual(policy.decide(rules, ["echo"]), "deny")
 
+    def test_a_regexp_word_must_match_the_whole_word(self):
+        rules = policy.parse(r"allow echo 'regexp:[a-z]{1,3}'")
+        self.assertEqual(policy.decide(rules, ["echo", "abc"]), "allow")
+        self.assertEqual(policy.decide(rules, ["echo", "abcd"]), "deny")     # too long, not a prefix match
+        self.assertEqual(policy.decide(rules, ["echo", "xabc"]), "deny")     # nor a suffix match
+        self.assertEqual(policy.decide(rules, ["echo", "ab;c"]), "deny")
+
+    def test_a_regexp_word_can_stop_a_command_language_chaining(self):
+        rules = policy.parse(r"""allow i3-msg 'regexp:exec flatpak run [A-Za-z.]+'""")
+        self.assertEqual(policy.decide(rules, ["i3-msg", "exec flatpak run org.signal.Signal"]), "allow")
+        self.assertEqual(policy.decide(rules, ["i3-msg", "exec flatpak run x; exec rm -rf /"]), "deny")
+        self.assertEqual(policy.decide(rules, ["i3-msg", "exec flatpak run x\nexec y"]), "deny")   # . and $ stay on a line
+
+    def test_regexps_and_globs_mix_and_a_regexp_does_not_span_words(self):
+        rules = policy.parse("allow podman 'regexp:ps|images' ...")
+        self.assertEqual(policy.decide(rules, ["podman", "ps", "-a"]), "allow")
+        self.assertEqual(policy.decide(rules, ["podman", "images"]), "allow")
+        self.assertEqual(policy.decide(rules, ["podman", "rm"]), "deny")
+        self.assertEqual(policy.decide(rules, ["podman", "ps -a"]), "deny")
+
+    def test_a_bad_regexp_is_an_error_naming_the_line(self):
+        with self.assertRaises(HostrunError) as caught:
+            policy.parse("allow ls\nallow echo 'regexp:[unclosed'")
+        self.assertIn("policy line 2", str(caught.exception))
+        self.assertIn("bad regexp", str(caught.exception))
+
+    def test_exact_rule_does_not_turn_a_regexp_looking_word_into_a_regexp(self):
+        argv = ["echo", "regexp:.*"]
+        rules = policy.parse(policy.exact_rule(argv))
+        self.assertEqual(policy.decide(rules, argv), "allow")
+        self.assertEqual(policy.decide(rules, ["echo", "regexp:anything"]), "deny")
+
     def test_allow_everything_is_not_expressible_by_accident(self):
         with self.assertRaises(HostrunError):
             policy.parse("allow ...")

@@ -32,7 +32,11 @@ the host, which decides whether to run it. So a tool can be written once and wor
         deny  sudo ...
 
   Each word is an fnmatch glob for the argv word in that position (`*` never spans words), and a
-  final `...` means "and anything after". `allow` needs at least one word, so it cannot be written
+  final `...` means "and anything after". A word that starts with `regexp:` is instead a regular
+  expression (Python's `re`) that must match the **whole** word, for when a glob is too loose: a program
+  that takes a command language in one argument (`i3-msg`, `sh -c`) lets a `*` match a `;`, but
+  `regexp:exec flatpak run [A-Za-z.]+` does not. A regexp that does not compile is an error when the
+  policy is read. Keep regexps as narrow as the commands you mean to allow. `allow` needs at least one word, so it cannot be written
   as allow-everything by accident. An `ask` rule asks you every time, whatever the mode.
 - **`--ask-unknown`** is the opt-in for making a policy: a command no rule matches is then *asked about*
   instead of refused, and the jail may **propose a policy**. A proposal shows you its whole text, and, if a
