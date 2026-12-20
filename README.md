@@ -97,7 +97,7 @@ so no directory is shared and no network is needed.
 * Your files are not visible to it. Pass data through standard input and output.
 * `install` does have network access, to fetch the package.
 
-### Keeping a VM warm
+### Fast startup using warm vms
 Booting takes seconds, which is too slow for some uses, such as a keybinding. `install --keep-warm forever|TIME`
 (or `pip-vm set NAME keep-warm forever|TIME|never`) keeps the app's VM running between runs, so a run is an ssh
 into it. `TIME` is an idle time after which the VM stops: `90s`, `30m`, `2h`, `1d`.
@@ -133,6 +133,8 @@ starting a VM and running `cowsay` took about 6 seconds.
 Linux with KVM available to your user, `qemu-system-x86_64`, `qemu-img`, `xorriso`, and `ssh`. x86_64 only.
 The first install needs the internet. `debugfs` (e2fsprogs), if present, is used to show the provisioning
 log if preparing the image fails.
+
+If you are using podman jails you need podman.
 
 ## Limits
 * A VM protects your machine from the program. It does not protect the internet from the program when
