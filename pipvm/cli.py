@@ -1,6 +1,8 @@
 """pip-vm: install Python programs with pipx inside a virtual machine, and run them there."""
 import argparse
 import contextlib
+import difflib
+import importlib.util
 import os
 import re
 import shlex
@@ -12,7 +14,12 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import apps, dbus, hostterm, image, podman, projects
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+
+from . import apps, dbus, hostterm, image, podman, projects, warm
 from .util import Error, debug, log, set_debug
 from .x11_filter import launch as x11_launch
 from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, GUEST_X_SOCKET, TRANSPORTS, Machine, Share
@@ -29,6 +36,9 @@ SETTINGS = {
     "host-emulator": "run the program in a window of a shared LXTerminal on your side, the VM running only the program (default: off)",
     "net": "let the program use the network on every run, without --net (default: off)",
     "hostrun": "let the program ask the host to run commands you allow, through pip-vm-hostrun (default: off)",
+    "keep-warm": "keep the app's VM running between runs, so a run is an ssh and not a boot: forever, or an idle time "
+                 "after which it stops (90s, 30m, 2h, 1d). It starts at the first run, and `pip-vm stop` stops it. A "
+                 "warm VM is not clean each run; `run --fresh` ignores it. never removes it (default: never)",
     "mount-cwd": "mount the directory you run the program from into the VM, at the same path, and start the "
                  "program there: ro (read-only), rw (read-write) or off. Never your home directory or a directory "
                  "above it (default: off)",
@@ -72,6 +82,76 @@ def local_source(spec):
     return path.resolve()
 
 
+def _read_pipvm_caps(machine, pkg_name):
+    """Return the [tool.pip-vm] table from the installed package, or {} if absent."""
+    script = (
+        "import importlib.metadata, pathlib, sys\n"
+        "try:\n"
+        "    dist = importlib.metadata.Distribution.from_name(sys.argv[1])\n"
+        "    # Walk from the dist-info dir up to find pyproject.toml\n"
+        "    p = pathlib.Path(str(dist._path)).parent\n"
+        "    for _ in range(4):\n"
+        "        t = p / 'pyproject.toml'\n"
+        "        if t.exists():\n"
+        "            print(t.read_text())\n"
+        "            break\n"
+        "        p = p.parent\n"
+        "except Exception:\n"
+        "    pass\n"
+    )
+    try:
+        out = machine.output(["python3", "-c", script, pkg_name])
+        if not out.strip():
+            return {}
+        data = tomllib.loads(out)
+        return data.get("tool", {}).get("pip-vm", {})
+    except Exception:
+        return {}
+
+
+def _caps_install_hint(pkg_spec, name, caps, args):
+    """Return the pip-vm install command the user needs to run, with all required caps."""
+    parts = ["pip-vm", "install"]
+    for apk in caps.get("apk", []):
+        parts += ["--apk", apk]
+    for share in caps.get("share", []):
+        parts += ["--share", share]
+    if caps.get("net"):
+        parts.append("--allow-net")
+    if caps.get("mount_cwd"):
+        parts.append(f"--mount-cwd-rw" if caps["mount_cwd"] == "rw" else "--mount-cwd")
+    if name != apps.default_name(pkg_spec):
+        parts += ["--name", name]
+    parts.append(pkg_spec)
+    return " ".join(shlex.quote(p) for p in parts)
+
+
+def _check_caps(machine, pkg_name, pkg_spec, app_name, args):
+    """Read [tool.pip-vm] from the installed package and fail if undeclared caps are present."""
+    caps = _read_pipvm_caps(machine, pkg_name)
+    if not caps:
+        return
+    missing = []
+    if caps.get("apk") and not set(caps["apk"]).issubset(set(getattr(args, "apk", []))):
+        missing.append(f"  --apk: {caps['apk']}")
+    if caps.get("share"):
+        provided = set(getattr(args, "share", []) or [])
+        required = set(caps["share"])
+        if not required.issubset(provided):
+            missing.append(f"  --share: {caps['share']}")
+    if caps.get("net") and not getattr(args, "allow_net", False):
+        missing.append("  --allow-net")
+    if caps.get("mount_cwd") and not getattr(args, "mount_cwd", None):
+        missing.append(f"  --mount-cwd{'rw' if caps['mount_cwd'] == 'rw' else ''}")
+    if missing:
+        hint = _caps_install_hint(pkg_spec, app_name, caps, args)
+        raise Error(
+            f"{pkg_name} declares pip-vm capabilities that weren't passed:\n"
+            + "\n".join(missing)
+            + f"\n\nInstall with:\n  {hint}\n\nOr rerun with --ignore-caps to skip this check."
+        )
+
+
 def install(args):
     if getattr(args, "podman", False):
         return install_podman(args)
@@ -92,6 +172,7 @@ def install(args):
     app = apps.create(name, base, spec)
     app.update(memory=args.memory, cpus=args.cpus)   # remembered for `reinstall`
     try:
+        store_shipped_policy(app, source)
         log(f"installing {spec} into a new VM disk for {name}")
         # A local project is shared into the VM read-only, copied to a scratch directory there, and built and
         # installed by pipx in the VM: its build code never runs on your machine.
@@ -107,6 +188,8 @@ def install(args):
                 raise Error(f"pipx could not install {spec} (status {status})")
             # The programs pipx linked into the user's bin directory are the package's commands.
             exes = machine.output(["sh", "-c", "ls -1 ~/.local/bin"]).split()
+            if not getattr(args, "ignore_caps", False):
+                _check_caps(machine, name, spec, name, args)
         written, skipped = apps.write_shims(app, exes)
     except BaseException:
         app.remove()
@@ -119,6 +202,15 @@ def install(args):
         log(f"{name} may ask the host to run commands your policy allows "
             f"(change it with: pip-vm set {name} hostrun off)")
         log(hostrun_policy_hint(name))
+    if app.stored_policy.exists():
+        log(f"{name}'s project ships a hostrun policy ({SHIPPED_POLICY}), stored but not installed: see it with "
+            f"`pip-vm install-policy --show {name}`, install it with `pip-vm install-policy {name}`")
+    if getattr(args, "keep_warm", None):
+        idle = warm.parse_keep_warm(args.keep_warm)
+        if idle is not None:
+            app.set_setting("keep-warm", args.keep_warm.strip().lower())
+            log(f"{name}'s VM will be kept running {warm.describe(idle)}, starting at its first run "
+                f"(change it with: pip-vm set {name} keep-warm VALUE; stop it with: pip-vm stop {name})")
     if getattr(args, "sidecar", None):
         app.set_setting("sidecar", args.sidecar)
         log(f"{name} will run these host sidecars: {', '.join(args.sidecar)} "
@@ -128,6 +220,15 @@ def install(args):
         log(f"{name} will get the directory you run it from, mounted "
             f"{'read-write' if args.mount_cwd == 'rw' else 'read-only'} "
             f"(change it with: pip-vm set {name} mount-cwd ro|rw|off)")
+    if getattr(args, "share", None):
+        # Validate before saving
+        for s in args.share:
+            parse_share(s)
+        app.set_setting("shares", args.share)
+        for s in args.share:
+            path, readonly = parse_share(s)
+            log(f"{name} will get {path} mounted {'read-only' if readonly else 'read-write'} "
+                f"(change it with: pip-vm set {name} shares default)")
     if getattr(args, "qemu_flags", None):
         app.set_setting("qemu-flags", args.qemu_flags)
         log(f"{name} will run with these extra QEMU flags: {args.qemu_flags} "
@@ -155,7 +256,8 @@ def install(args):
 def install_podman(args):
     """Install into a container image instead of a VM disk (see pipvm.podman)."""
     for flag, text in ((args.hostrun, "--hostrun"), (args.host_emulator, "--host-emulator"),
-                       (args.vm_emulator, "--vm-emulator"), (getattr(args, "qemu_flags", None), "--qemu-flags")):
+                       (args.vm_emulator, "--vm-emulator"), (getattr(args, "qemu_flags", None), "--qemu-flags"),
+                       (getattr(args, "keep_warm", None), "--keep-warm")):
         if flag:
             raise Error(f"{text} needs a VM; it cannot be used with --podman")
     podman_flags_wanted(getattr(args, "podman_flags", None), None)   # refuse text that does not split, before building
@@ -249,6 +351,16 @@ def hostrun_socket(name):
     return Path(runtime) / "pip-vm-hostrun" / name / "hostrun.sock"
 
 
+def hostrun_command():
+    """The command that runs the hostrun server: the pip_vm_hostrun package pip-vm itself depends on, run from
+    pip-vm's own environment. So the server is the version this pip-vm was released with (policies use its
+    features), and it does not need to be on your PATH."""
+    if importlib.util.find_spec("pip_vm_hostrun") is None:
+        raise Error("this app uses hostrun, which needs the `pip-vm-hostrun` package in pip-vm's own environment. "
+                    "pip-vm depends on it, so reinstalling pip-vm puts it there (pipx install --force pip-vm)")
+    return [sys.executable, "-m", "pip_vm_hostrun"]
+
+
 @contextlib.contextmanager
 def hostrun_server(name, ask_unknown=False, ask_gui=False):
     """Run `pip-vm-hostrun serve NAME` for the length of one run and yield its socket.
@@ -258,13 +370,10 @@ def hostrun_server(name, ask_unknown=False, ask_gui=False):
     ~/.config/pip-vm/hostrun/NAME.policy) decides what runs. A command no rule matches is refused, unless
     ask_unknown: then it is asked about, and the program may propose a policy.
     """
-    binary = shutil.which("pip-vm-hostrun")
-    if not binary:
-        raise Error("this app uses hostrun, which needs `pip-vm-hostrun` on the host: "
-                    "pipx install <pipvm checkout>/hostrun")
+    command = hostrun_command()
     socket_path = hostrun_socket(name)
     options = (["--ask-unknown"] if ask_unknown else []) + (["--ask-gui"] if ask_gui else [])
-    proc = subprocess.Popen([binary, "serve", "--quiet", *options, name])
+    proc = subprocess.Popen([*command, "serve", "--quiet", *options, name])
     try:
         for _ in range(100):
             if socket_path.exists():
@@ -449,6 +558,21 @@ def cwd_share(flag, app, cwd=None):
     return Share(directory, "cwd", str(directory), readonly=mode != "rw")
 
 
+def fixed_shares(app):
+    """Host directories permanently shared with this app, as declared at install time with --share."""
+    raw = app.setting("shares")
+    if not raw:
+        return []
+    result = []
+    for i, text in enumerate(raw):
+        try:
+            path, readonly = parse_share(text)
+        except Error:
+            continue
+        result.append(Share(path, f"share{i}", str(path), readonly=readonly))
+    return result
+
+
 def start_in(directory, argv):
     """argv, run from `directory` in the VM (the directory is passed as an argument, never put in the script)."""
     return ["sh", "-c", 'cd "$1" 2>/dev/null || cd; shift; exec "$@"', "sh", directory, *argv]
@@ -558,12 +682,18 @@ def run(args):
                 x11_launch.filter_running(x11_mode, log_path, **x11_window_options(app))))))
             env["DISPLAY"] = ":0"
             log(f"windows go through the X11 filter ({x11_mode}); what it refuses is logged in {log_path}")
-        with Machine(app.disk, logs, key=key, net=net_wanted(args.net, app), snapshot=True, memory=args.memory,
-                     cpus=args.cpus, shares=[s for s in (config, here) if s],
-                     transport=transport, boot=direct_boot(args.direct_boot, app, transport),
-                     qemu_flags=qemu_flags) as machine:
-            machine.wait_ready()
-            machine.mount_shares()
+        idle = warm.wanted(app, getattr(args, "fresh", False))
+        if idle is not None and here:
+            log(f"{app.name} keeps a warm VM, but this run mounts {here.host}, which only a fresh VM can: "
+                f"starting one")
+            idle = None
+        options = dict(net=net_wanted(args.net, app), memory=args.memory, cpus=args.cpus,
+                       shares=[s for s in (config, here, *fixed_shares(app)) if s], transport=transport,
+                       boot=direct_boot(args.direct_boot, app, transport), qemu_flags=qemu_flags)
+        # A fresh machine is started and stopped for this run, unless the app is kept warm: then the first run
+        # starts its VM and the runs after that use it (see pipvm.warm).
+        with warm.session(app, logs, key, options, idle, exclusive=bool(forwards),
+                          machine_class=Machine) as machine:
             if args.in_terminal:      # already in a window on the host: the program gets its terminal
                 if use_xephyr:
                     return run_with_display(machine, argv, app.name, tty=True, forwards=forwards, env=env,
@@ -759,6 +889,16 @@ def set_setting(args):
         app.set_setting("qemu-flags", text)
         log(f"{app.name}: QEMU flags are now {text if text else 'none'}")
         return 0
+    if args.setting == "keep-warm":
+        if app.backend == "podman":
+            raise Error(f"keep-warm needs a VM, and {app.name} is a podman app")
+        idle = warm.parse_keep_warm(args.value)     # refuses text it cannot read, before it is saved
+        app.set_setting("keep-warm", None if idle is None else args.value.strip().lower())
+        if idle is None and warm.stop(app):
+            log(f"{app.name}: stopped its warm VM")
+        log(f"{app.name}: its VM is now " + ("started fresh for every run" if idle is None
+                                             else f"kept running {warm.describe(idle)} (it starts at the next run)"))
+        return 0
     if args.setting == "podman-flags":
         if app.backend != "podman":
             raise Error(f"podman-flags needs a podman app, and {app.name} is a VM")
@@ -825,6 +965,78 @@ def read_policy(path):
         raise Error(f"cannot read {path}: {error.strerror}")
 
 
+SHIPPED_POLICY = "hostrun.policy"   # the file a project keeps in its directory to say what its jail may run on the host
+
+
+def store_shipped_policy(app, source):
+    """Keep a copy of the policy the project ships (hostrun.policy in its directory) as it is right now, beside
+    the app, so that `install-policy` later installs exactly what was there at install time and never fetches
+    it again. Nothing is activated. A project without one, or a package that is not a local directory, has none."""
+    shipped = source / SHIPPED_POLICY if source else None
+    if shipped is None or not shipped.is_file():
+        return
+    try:
+        app.stored_policy.write_text(shipped.read_text())
+    except (OSError, UnicodeDecodeError) as error:
+        raise Error(f"cannot read {shipped}: {error}")
+
+
+def policy(args):
+    """Print the app's current hostrun policy: the installed file, with any edits made to it."""
+    return info(argparse.Namespace(name=args.name, hostrun_policy=True))
+
+
+def install_policy(args):
+    """Show, and with your approval install, the hostrun policy stored at install time. With --show, only show it
+    (and, if a policy is already installed, how it differs). The old policy is kept as NAME.policy.old."""
+    app = apps.get(args.name)
+    new = read_policy(app.stored_policy)
+    if new is None:
+        raise Error(f"{app.name} has no stored policy: its project had no {SHIPPED_POLICY} when it was installed "
+                    f"(add one to the project, then `pip-vm reinstall {app.name}`)")
+    path = hostrun_policy_file(app.name)
+    current = read_policy(path)
+    print(new, end="" if new.endswith("\n") else "\n")
+    if current == new:
+        log(f"that is the policy already installed at {path}")
+        return 0
+    if current is None:
+        log(f"this would be a new policy at {path} ({policy_rule_count(new)} rules)")
+    else:
+        changes = "".join(difflib.unified_diff(current.splitlines(True), new.splitlines(True),
+                                               f"installed ({path})", f"stored ({app.stored_policy})"))
+        log(f"this would replace the policy at {path} (the old one is kept as {path.name}.old); changes:\n{changes}")
+    if args.show:
+        return 0
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise Error("not a terminal, so I cannot ask: pass --yes to install it without being asked")
+        if input("Install this policy? [y/N] ").strip().lower() not in ("y", "yes"):
+            log("not installed")
+            return 1
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if current is not None:
+        shutil.copy2(path, path.with_name(path.name + ".old"))
+    temporary = path.with_name(path.name + ".new")
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+        handle.write(new)
+    os.replace(temporary, path)
+    log(f"installed the policy for {app.name}: {path}")
+    if not hostrun_wanted(None, app):
+        log(f"hostrun is off for {app.name}, so it will not be used yet (pip-vm set {app.name} hostrun on)")
+    return 0
+
+
+def stop_warm(args):
+    """Stop the app's warm VM, if it has one running."""
+    app = apps.get(args.name)
+    if warm.stop(app):
+        log(f"stopped {app.name}'s warm VM")
+    else:
+        log(f"{app.name} has no warm VM running")
+    return 0
+
+
 def info(args):
     """Describe an installed app. With --hostrun-policy, print the policy that decides what its jail
     may run on the host: the file itself, on standard output, so it can be read or saved as it is."""
@@ -861,6 +1073,12 @@ def info(args):
     if app.setting("x11-window"):
         print(f"x11-window\t{app.setting('x11-window')}")
     print(f"policy\t{path} ({'no file' if text is None else str(policy_rule_count(text)) + ' rules'})")
+    stored = read_policy(app.stored_policy)
+    if stored is not None:
+        print(f"shipped-policy\t{policy_rule_count(stored)} rules, "
+              f"{'installed' if stored == text else 'not installed (pip-vm install-policy --show ' + app.name + ')'}")
+    if app.setting("keep-warm"):
+        print(f"keep-warm\t{app.setting('keep-warm')}\t({warm.status(app) or 'not running; it starts at the next run'})")
     return 0
 
 
@@ -876,6 +1094,7 @@ def list_apps(args):
 def uninstall(args):
     app = apps.get(args.name)
     backend = app.backend
+    warm.stop(app)          # it holds the disk
     app.remove()
     if backend == "podman":
         podman.remove_image(app.name)
@@ -887,6 +1106,7 @@ def reinstall(args):
     hostrun, emulators, ...) and the memory and CPUs it was installed with. The old copy is kept until the new
     one is built, and put back if building fails."""
     old = apps.get(args.name)
+    warm.stop(old)          # it holds the disk that is about to be moved
     info = old.info()
     saved_settings = dict(info.get("settings", {}))
     old_exes, old_bin = list(old.exes()), info.get("bin_dir")
@@ -942,6 +1162,11 @@ def parser():
     installer.add_argument("--hostrun", action="store_true",
                            help="Let the app ask the host to run commands your policy allows (needs pip-vm-hostrun "
                                 "on the host). Remembered. Change it later with `pip-vm set NAME hostrun on|off`")
+    installer.add_argument("--keep-warm", metavar="forever|TIME", default=None,
+                           help="Keep this app's VM running between runs, so a run is an ssh and not a boot: forever, "
+                                "or until it has been idle for TIME (90s, 30m, 2h, 1d). It starts at the first run. "
+                                "A warm VM is not clean each run (`run --fresh` ignores it); `pip-vm stop NAME` stops "
+                                "it. Remembered. Change it later with `pip-vm set NAME keep-warm VALUE|never`")
     installer.add_argument("--sidecar", metavar="COMMAND", action="append", default=[],
                            help="Start this host command alongside each run, as you (not in the jail). Repeatable. "
                                 "It is sent SIGTERM and waited for when the app exits. Saved with the app; "
@@ -996,6 +1221,15 @@ def parser():
                            help="Run this app in a terminal window: an xterm in the VM, shown in the Xephyr window, so a "
                                 "text program gets a real mouse and keyboard. Remembered; standard input is not passed "
                                 "on. Change it later with `pip-vm set NAME vm-emulator on|off`")
+    installer.add_argument("--ignore-caps", action="store_true", dest="ignore_caps",
+                           help="Skip the [tool.pip-vm] capabilities check. Normally, if the package declares "
+                                "required APK packages or shared directories in its pyproject.toml and you did not "
+                                "pass the matching flags, the install fails and shows you the right command. "
+                                "This flag bypasses that check.")
+    installer.add_argument("--share", action="append", default=[], metavar="DIR[:ro|:rw]",
+                           help="Mount this host directory into the VM each time the app runs, at the same path. "
+                                "Read-only unless :rw is given. Repeatable. Remembered; "
+                                "change it with `pip-vm set NAME shares -- 'DIR[:ro|:rw] ...'`, or default to remove")
     sizes(installer)
 
     runner = sub.add_parser("run", help="Start a fresh VM and run the program in it; options go before NAME")
@@ -1023,6 +1257,9 @@ def parser():
                         help="Let the program ask the host to run commands your policy allows (pip-vm-hostrun, "
                              "~/.config/pip-vm/hostrun/<app>.policy), or not. Without this, the app's saved "
                              "setting is used (see `pip-vm set`), and then the default: off")
+    runner.add_argument("--fresh", action="store_true",
+                        help="This run only: start a fresh VM even if the app is kept warm (see `install "
+                             "--keep-warm`). The warm VM, if there is one, is left as it is")
     runner.add_argument("--qemu-flags", metavar="FLAGS",
                         help="This run only: extra QEMU command-line arguments, as one quoted string, added as they "
                              "are (for example a USB device to pass through). Write --qemu-flags='-flag ...' with an "
@@ -1105,11 +1342,27 @@ def parser():
     sizes(executor)
     executor.add_argument("args", nargs=argparse.REMAINDER, help="-- COMMAND [ARGS...]")
 
+    stopper = sub.add_parser("stop", help="Stop an app's warm VM (see `install --keep-warm`)")
+    stopper.add_argument("name")
     sub.add_parser("list", help="List installed apps")
     describer = sub.add_parser("info", help="Describe an installed app")
     describer.add_argument("name")
     describer.add_argument("--hostrun-policy", action="store_true",
                            help="print the policy that decides which commands its program may run on the host")
+    policy_viewer = sub.add_parser(
+        "policy", help="Print an app's current hostrun policy (the installed file, with any edits)")
+    policy_viewer.add_argument("name")
+    policy_installer = sub.add_parser(
+        "install-policy", help="Show, or install, the hostrun policy the app's project shipped",
+        description=f"`pip-vm install` stores a copy of the {SHIPPED_POLICY} in the project's directory, as it was "
+                    "then, without activating it. This shows that stored copy (with --show, and how it differs from "
+                    "the installed policy) or, with your approval, installs it as the app's policy. The policy now "
+                    "in effect, with any edits, is `pip-vm policy NAME`.")
+    policy_installer.add_argument("name")
+    policy_installer.add_argument("--show", action="store_true",
+                                  help="only show the policy that would be installed, and how it differs")
+    policy_installer.add_argument("--yes", "-y", action="store_true",
+                                  help="install it without asking (needed when this is not a terminal)")
     setter = sub.add_parser("set", help="Change an app's saved setting, which runs without a flag use",
                             description="Settings: " + "; ".join(f"{key}: {text}" for key, text in SETTINGS.items()))
     setter.add_argument("name")
@@ -1138,7 +1391,8 @@ def main():
         set_debug(True)
     try:
         return {"install": install, "run": run, "exec": exec_run, "list": list_apps, "info": info, "set": set_setting,
-                "uninstall": uninstall, "reinstall": reinstall}[args.action](args)
+                "uninstall": uninstall, "reinstall": reinstall, "policy": policy, "stop": stop_warm,
+                "install-policy": install_policy}[args.action](args)
     except Error as error:
         print(f"pip-vm: {error}", file=sys.stderr)
         return 1

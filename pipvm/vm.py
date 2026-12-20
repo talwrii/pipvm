@@ -153,6 +153,13 @@ class Machine:
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
+    def attach(self, port=None):
+        """Use a machine another process already started (a warm VM): only ssh is needed, to this port, or over
+        the control socket in self.logs with the serial transport. This object does not own it and never stops it."""
+        if port is not None:
+            self.port = port
+        return self
+
     @property
     def host(self):
         """What follows user@ on the ssh command line. With the serial transport it is only a name: the

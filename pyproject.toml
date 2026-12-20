@@ -8,7 +8,7 @@ version = "1.1.0"
 description = "Like pipx, but each installed program runs in a throwaway virtual machine"
 readme = "README.md"
 requires-python = ">=3.9"
-dependencies = [ "ziglang",]
+dependencies = [ "ziglang", "pip-vm-hostrun>=0.4.0",]
 
 [project.scripts]
 pip-vm = "pipvm.cli:main"

@@ -621,7 +621,7 @@ class HostrunSetting(XephyrSetting):
     def test_the_server_is_started_with_the_flag_only_when_asked(self):
         socket = self.directory / "hostrun.sock"
         socket.touch()
-        with patch("pipvm.cli.shutil.which", return_value="/bin/pip-vm-hostrun"), \
+        with patch("pipvm.cli.hostrun_command", return_value=["/bin/pip-vm-hostrun"]), \
              patch("pipvm.cli.hostrun_socket", return_value=socket), \
              patch("pipvm.cli.subprocess.Popen") as popen:
             popen.return_value.poll.return_value = None
@@ -646,8 +646,8 @@ class HostrunSetting(XephyrSetting):
         self.assertIn(str(path), hint)
         self.assertIn("pip-vm info tool --hostrun-policy", hint)
 
-    def test_a_missing_hostrun_binary_is_explained(self):
-        with patch("shutil.which", return_value=None), self.assertRaises(Error) as caught:
+    def test_a_missing_hostrun_package_is_explained(self):
+        with patch("pipvm.cli.importlib.util.find_spec", return_value=None), self.assertRaises(Error) as caught:
             with cli.hostrun_server("tool"):
                 pass
         self.assertIn("pip-vm-hostrun", str(caught.exception))

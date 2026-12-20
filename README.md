@@ -78,14 +78,42 @@ so no directory is shared and no network is needed.
   rather than on the terminal; `--ask-gui` also implies `--hostrun-ask-unknown`. For example,
   `pip-vm run --ask-gui gopro-wifi -- --create-policy --iface IFACE`. `pip-vm info NAME --hostrun-policy`
   prints the policy. The package is in
-  [`hostrun/`](hostrun/README.md); install it on the host with `pipx install ./hostrun`.
+  [`hostrun/`](hostrun/README.md). pip-vm depends on it and runs its server from its own environment
+  (`python -m pip_vm_hostrun serve NAME`), so there is nothing else to install on the host, and the server is
+  always the version your pip-vm needs (policies can use `regexp:` rules, which need hostrun 0.4 or later).
+* **A policy shipped with the project.** A local project can keep a `hostrun.policy` in its directory. `install`
+  (and `reinstall`) stores a copy of it, as it was then, beside the app, and **does not activate it**. Then:
+  `pip-vm install-policy --show NAME` prints what would be installed and how it differs from the policy in
+  effect; `pip-vm install-policy NAME` shows the same, asks, and installs it (mode 600; the old one is kept as
+  `NAME.policy.old`; `--yes` skips the question when there is no terminal); `pip-vm policy NAME` prints the policy
+  in effect now, with any edits you made. The stored copy is what is installed, never the project file as it is
+  later, so what you looked at is what you get.
 
 * The program runs in the guest as an unprivileged user. QEMU itself runs as you, not root.
 * A **new machine is started for every run**, and everything the program writes to its disk is thrown
-  away when it stops. Programs that need to keep state between runs cannot yet.
+  away when it stops. Programs that need to keep state between runs cannot yet. (An app can be
+  [kept warm](#keeping-a-vm-warm), which is the exception.)
 * The guest has **no network** unless you pass `--net`: it cannot reach the internet, your LAN or your host.
 * Your files are not visible to it. Pass data through standard input and output.
 * `install` does have network access, to fetch the package.
+
+### Keeping a VM warm
+Booting takes seconds, which is too slow for some uses, such as a keybinding. `install --keep-warm forever|TIME`
+(or `pip-vm set NAME keep-warm forever|TIME|never`) keeps the app's VM running between runs, so a run is an ssh
+into it. `TIME` is an idle time after which the VM stops: `90s`, `30m`, `2h`, `1d`.
+
+* **It starts at the first run**, which waits for the boot as before; later runs do not. The VM is a detached
+  process (`python -m pipvm.warm warm-serve NAME`), and its state is in the app's directory under `warm/`.
+* **Same jail.** The disk is still a throwaway snapshot, the network is off unless the app has it, and hostrun
+  and the display are forwarded per run as usual. What a run needs at QEMU level (network, memory, CPUs, shared
+  directories, transport, QEMU flags) is the VM's *signature*: a run that needs a different one restarts it.
+  A run with `--mount-cwd` gets a fresh VM, since that directory differs each time.
+* **Not clean each run.** Processes and files a run leaves in the guest are there for the next one, and the
+  snapshot overlay grows while it is up. `pip-vm run --fresh NAME` ignores the warm VM for one run, and
+  `pip-vm stop NAME` stops it. `reinstall` and `uninstall` stop it first. It holds the app's memory (1 GB by
+  default) while it is up.
+* Runs that forward a socket (hostrun, the display) take turns, because they put it at the same path in the guest.
+* `pip-vm info NAME` shows the setting and whether the VM is running.
 
 ## How it works
 * The first install downloads Alpine's cloud image (checked against Alpine's published sha512) and runs a

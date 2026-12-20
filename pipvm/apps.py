@@ -57,6 +57,12 @@ class App:
         return self.directory / "logs"
 
     @property
+    def stored_policy(self):
+        """The hostrun policy the project shipped when this app was installed (kept so `pip-vm install-policy`
+        installs what was seen at install time, not whatever the file has become). Not the active policy."""
+        return self.directory / "hostrun.policy"
+
+    @property
     def backend(self):
         """"vm" (a disk on the prepared image) or "podman" (a container image)."""
         return self.info().get("backend", "vm")

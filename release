@@ -3,6 +3,12 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+# pip-vm depends on pip-vm-hostrun (and starts its server), so a new hostrun has to be on PyPI before the
+# pip-vm that needs it. Its own release script does that, and does nothing when its version is already released.
+# It runs before the SSH ControlMaster below on purpose: it opens and closes its own.
+echo "📦 Releasing pip-vm-hostrun first (if its version is new)..."
+(cd hostrun && ./release)
+
 # SSH ControlMaster setup
 CONTROL_PATH="/tmp/ssh-release-%r@%h:%p"
 
