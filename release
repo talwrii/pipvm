@@ -8,6 +8,9 @@ set -o pipefail
 # It runs before the SSH ControlMaster below on purpose: it opens and closes its own.
 echo "📦 Releasing pip-vm-hostrun first (if its version is new)..."
 (cd hostrun && ./release)
+# pip-vm-hostpath is the library apps use in the guest to find what pip-vm shared with them; released the same way.
+echo "📦 Releasing pip-vm-hostpath (if its version is new)..."
+(cd hostpath && ./release)
 
 # SSH ControlMaster setup
 CONTROL_PATH="/tmp/ssh-release-%r@%h:%p"
