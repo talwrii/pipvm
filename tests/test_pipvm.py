@@ -104,10 +104,32 @@ class MachineCommand(unittest.TestCase):
         # the directory above the mount point was made by root, so it is handed back to the user
         self.assertIn("chown pipvm:pipvm /home/pipvm/.config ", command[-1])
 
-    def test_nothing_is_run_when_there_are_no_shares(self):
+    def test_with_no_shares_only_the_info_is_written(self):
         with patch("subprocess.run") as run:
+            run.return_value.returncode = 0
             self.machine().mount_shares()
-        run.assert_not_called()
+        script = run.call_args.args[0][-1]
+        self.assertNotIn("mount -t 9p", script)
+        self.assertIn(""""shares": {}""", script)
+        self.assertIn("> /run/pipvm-info/shares.json", script)
+
+    def test_the_info_maps_each_share_and_is_written_last(self):
+        from pipvm.vm import Share
+        with patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            self.machine(shares=[Share(Path("/sys"), "share0", "/run/pipvm-shares/sys", True)]).mount_shares()
+        script = run.call_args.args[0][-1]
+        self.assertIn("""{"shares": {"/sys": "/run/pipvm-shares/sys"}}""", script)
+        self.assertLess(script.index("mount -t 9p"), script.index("shares.json"))    # no info about a failed mount
+        self.assertIn("chmod 644 /run/pipvm-info/shares.json", script)               # root's, read-only to the program
+
+    def test_guest_mountpoint_moves_only_shares_that_would_hide_the_guests_own_files(self):
+        from pipvm.vm import guest_mountpoint
+        self.assertEqual(guest_mountpoint(Path("/sys")), "/run/pipvm-shares/sys")
+        self.assertEqual(guest_mountpoint(Path("/etc/foo")), "/run/pipvm-shares/etc/foo")
+        self.assertEqual(guest_mountpoint(Path("/home/me/data")), "/home/me/data")
+        self.assertEqual(guest_mountpoint(Path("/tmp/x")), "/tmp/x")
+        self.assertEqual(guest_mountpoint(Path("/system")), "/system")
 
     def test_a_failed_mount_is_reported(self):
         from pipvm.vm import Share
@@ -581,13 +603,13 @@ class HostrunSetting(XephyrSetting):
     def test_off_by_default(self):
         call = self.run_plain()
         self.assertEqual(call.kwargs["forwards"], [])
-        self.assertEqual(call.kwargs["env"], {})
+        self.assertEqual(call.kwargs["env"], cli.INFO_ENV)
 
     def test_the_flag_forwards_the_socket_and_names_it(self):
         call = self.run_plain("--hostrun")
         self.assertEqual(call.kwargs["forwards"],
                          [(cli.HOSTRUN_GUEST_SOCKET, "/run/user/1/pip-vm-hostrun/tool/hostrun.sock")])
-        self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
+        self.assertEqual(call.kwargs["env"], {**cli.INFO_ENV, "HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
 
     def test_the_saved_setting_and_no_hostrun(self):
         cli.set_setting(cli.parser().parse_args(["set", "tool", "hostrun", "on"]))
@@ -602,7 +624,7 @@ class HostrunSetting(XephyrSetting):
         call = self.run_plain("--hostrun-ask-unknown")
         self.assertTrue(self.asked_unknown)
         self.assertFalse(self.asked_gui)
-        self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
+        self.assertEqual(call.kwargs["env"], {**cli.INFO_ENV, "HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
         self.assertEqual(self.run_plain().kwargs["forwards"], [])      # nothing was saved
         self.assertIsNone(self.app.setting("hostrun"))
 
@@ -610,7 +632,7 @@ class HostrunSetting(XephyrSetting):
         call = self.run_plain("--ask-gui")
         self.assertTrue(self.asked_unknown)
         self.assertTrue(self.asked_gui)
-        self.assertEqual(call.kwargs["env"], {"HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
+        self.assertEqual(call.kwargs["env"], {**cli.INFO_ENV, "HOSTRUN_SOCKET": cli.HOSTRUN_GUEST_SOCKET})
         self.assertEqual(self.run_plain().kwargs["forwards"], [])
 
     def test_ask_unknown_contradicts_no_hostrun(self):

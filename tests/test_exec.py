@@ -153,8 +153,9 @@ class Exec(unittest.TestCase):
             def mount_shares(self):
                 self.mounted = True
 
-            def run(self, command, tty=False):
+            def run(self, command, tty=False, env=None):
                 self.commands.append(command)
+                self.env = env
                 return install_status if self.kwargs.get("net") and not self.kwargs.get("snapshot") else run_status
 
         with patch("pipvm.cli.image.ensure_prepared", return_value=Path("base.qcow2")), \
@@ -188,6 +189,13 @@ class Exec(unittest.TestCase):
         self.assertEqual(run.commands[0][4:], ["echo", "hi"])
         self.assertIn(f"cd {self.data}", run.commands[0][2])                       # starts in the first --share
         self.assertIn(f"PYTHONPATH={self.project}", run.commands[0][2])
+        self.assertEqual(run.env, {"PIPVM_INFO": "/run/pipvm-info"})                # where hostpath finds the shares
+
+    def test_a_share_of_a_guest_system_directory_is_mounted_aside(self):
+        with patch("pipvm.cli.parse_share", return_value=(Path("/sys"), True)):
+            _, (run,) = self.run_exec("--no-project", "--share", "/sys", "--", "true")
+        self.assertEqual([(str(s.host), s.mountpoint) for s in run.kwargs["shares"]],
+                         [("/sys", "/run/pipvm-shares/sys")])
 
     def test_nothing_to_install_means_a_single_offline_vm(self):
         _, machines = self.run_exec("--no-project", "--", "true")

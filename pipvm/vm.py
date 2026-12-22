@@ -1,4 +1,5 @@
 """Starting a QEMU virtual machine, and running commands in it over ssh."""
+import json
 import os
 import shlex
 import socket
@@ -18,6 +19,24 @@ GUEST_X_DIRECTORY = "/tmp/.X11-unix"
 GUEST_X_SOCKET = f"{GUEST_X_DIRECTORY}/X0"   # display :0 in the guest
 GUEST_FORWARD_DIRECTORY = "/tmp/.pip-vm"      # where other host sockets (hostrun, ...) are forwarded to
 GUEST_HOME = f"/home/{GUEST_USER}"
+# What the program may know about its jail, written by root so it cannot change it: shares.json maps each shared host
+# directory to where it is mounted. INFO_ENV tells the program it runs under pip-vm and where this is (pip_vm_hostpath).
+GUEST_INFO_DIR = "/run/pipvm-info"
+INFO_ENV = {"PIPVM_INFO": GUEST_INFO_DIR}
+GUEST_SHARES_DIR = "/run/pipvm-shares"   # where a share goes when its own path would hide part of the guest's system
+# The guest's own trees, where a mount would hide something it needs. Not /tmp, /mnt, /media, /opt, /srv: a shared
+# directory there covers nothing, so it keeps its own path and the program can be given host paths as they are.
+GUEST_SYSTEM_DIRS = {"bin", "boot", "dev", "etc", "lib", "lib64", "proc", "root", "run", "sbin", "sys", "usr", "var"}
+
+
+def guest_mountpoint(path):
+    """Where a shared host directory is mounted in the VM: at its own path, unless that is in one of the guest's
+    system directories (/sys, /etc, ...), which the mount would hide; then under GUEST_SHARES_DIR, so the host's
+    /sys is /run/pipvm-shares/sys. The program finds it through GUEST_INFO_DIR."""
+    parts = Path(path).parts
+    if len(parts) > 1 and parts[1] in GUEST_SYSTEM_DIRS:
+        return GUEST_SHARES_DIR + str(path)
+    return str(path)
 
 
 class Share(NamedTuple):
@@ -116,11 +135,10 @@ class Machine:
         return cmd + self.qemu_flags
 
     def mount_shares(self):
-        """Mount the shared host directories in the guest. Done as root, once ssh is up."""
-        if not self.shares:
-            return
+        """Mount the shared host directories in the guest and record where in GUEST_INFO_DIR (read-only to the
+        program: root owns it). Done as root, once ssh is up."""
         debug(f"mounting {len(self.shares)} share(s) in the guest")
-        steps = ["modprobe 9p 9pnet_virtio 2>/dev/null || true"]
+        steps = ["{ modprobe 9p 9pnet_virtio 2>/dev/null || true; }"] if self.shares else []
         for share in self.shares:
             options = "trans=virtio,version=9p2000.L,msize=262144" + (",ro" if share.readonly else "")
             where = shlex.quote(share.mountpoint)
@@ -128,7 +146,11 @@ class Machine:
             parent = shlex.quote(os.path.dirname(share.mountpoint))
             steps.append(f"mkdir -p {where} && chown {GUEST_USER}:{GUEST_USER} {parent} "
                          f"&& mount -t 9p -o {options} {share.tag} {where}")
-        result = subprocess.run(self._ssh() + [f"{ADMIN_USER}@{self.host}", "; ".join(steps)],
+        info = json.dumps({"shares": {str(share.host): share.mountpoint for share in self.shares}}, sort_keys=True)
+        steps.append(f"mkdir -p {GUEST_INFO_DIR} && printf '%s\\n' {shlex.quote(info)} > {GUEST_INFO_DIR}/shares.json "
+                     f"&& chmod 755 {GUEST_INFO_DIR} && chmod 644 {GUEST_INFO_DIR}/shares.json")
+        # Stop at the first failure, so it is the one reported (and no info is written about missing mounts).
+        result = subprocess.run(self._ssh() + [f"{ADMIN_USER}@{self.host}", " && ".join(steps)],
                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if result.returncode != 0:
             raise Error("could not mount the shared directories in the VM: " + result.stderr.strip())
@@ -174,6 +196,9 @@ class Machine:
             where = ["-p", str(self.port)]
         return ["ssh", "-i", str(self.key), *where,
                 "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                # Keep the VM key out of the user's agent: with `AddKeysToAgent` in ~/.ssh/config, ssh would
+                # otherwise add it there (and a confirming agent would then ask before every run).
+                "-o", "IdentityAgent=none", "-o", "AddKeysToAgent=no",
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=3"]
 

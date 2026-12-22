@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pip-vm-hostpath"
+version = "0.1.0"
+description = "If running in a pip-vm jail, open shared volumes for collision avoidance. Otherwise transparently open the path."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[[project.authors]]
+name = "readwithai"
+
+[tool.setuptools]
+packages = ["pip_vm_hostpath"]

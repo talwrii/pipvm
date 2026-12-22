@@ -59,6 +59,11 @@ apk add --no-cache libusb
 # Installed programs run as an ordinary user, with the host user's uid so that the host's files shared into
 # the VM are readable by it. Only the key pipvm made may log in, as that user (to run programs) or as root
 # (to mount directories and power off cleanly): nothing else has a way in.
+# Newer Alpine cloud images ship a default user (alpine, uid 1000) that can hold the host's uid: remove it first.
+taken=$(awk -F: -v u=@UID@ '$3 == u {print $1}' /etc/passwd)
+if [ -n "$taken" ] && [ "$taken" != pipvm ]; then deluser --remove-home "$taken"; fi
+taken=$(awk -F: -v g=@UID@ '$3 == g {print $1}' /etc/group)
+if [ -n "$taken" ] && [ "$taken" != pipvm ]; then delgroup "$taken"; fi
 adduser -D -s /bin/sh -u @UID@ pipvm
 # USB devices passed through to the VM belong to that user too, so a program can open them. mdev takes the first
 # rule that matches, so this goes before the defaults.

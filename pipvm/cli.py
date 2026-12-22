@@ -22,7 +22,8 @@ except ImportError:
 from . import apps, dbus, hostterm, image, podman, projects, warm
 from .util import Error, debug, log, set_debug
 from .x11_filter import launch as x11_launch
-from .vm import GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, GUEST_X_SOCKET, TRANSPORTS, Machine, Share
+from .vm import (GUEST_FORWARD_DIRECTORY, GUEST_HOME, GUEST_USER, GUEST_X_SOCKET, INFO_ENV, TRANSPORTS, Machine,
+                 Share, guest_mountpoint)
 from .xephyr_run import cli as xephyr
 from .xephyr_run import lazy
 
@@ -569,7 +570,7 @@ def fixed_shares(app):
             path, readonly = parse_share(text)
         except Error:
             continue
-        result.append(Share(path, f"share{i}", str(path), readonly=readonly))
+        result.append(Share(path, f"share{i}", guest_mountpoint(path), readonly=readonly))
     return result
 
 
@@ -664,7 +665,7 @@ def run(args):
         log(f"extra QEMU flags: {shlex.join(qemu_flags)}")
     with tempfile.TemporaryDirectory(prefix="pipvm-run-") as logs, contextlib.ExitStack() as stack:
         stack.enter_context(sidecars(sidecar_commands(app.setting("sidecar"))))
-        forwards, env = [], {}
+        forwards, env = [], dict(INFO_ENV)    # tells the program it runs under pip-vm, and where its info is
         ask_unknown = args.hostrun_ask_unknown or args.ask_gui
         if ask_unknown and args.hostrun is False:
             raise Error("--ask-gui/--hostrun-ask-unknown and --no-hostrun contradict each other")
@@ -818,7 +819,7 @@ def exec_run(args):
     chosen = []
     for number, text in enumerate(args.share):
         path, readonly = parse_share(text)
-        chosen.append(Share(path, f"share{number}", str(path), readonly))
+        chosen.append(Share(path, f"share{number}", guest_mountpoint(path), readonly))
     shares += chosen
     cwd = chosen[0].mountpoint if chosen else (str(project.directory) if project else GUEST_HOME)
     base, key = image.ensure_extended(packages), image.ensure_key()
@@ -843,7 +844,7 @@ def exec_run(args):
             machine.wait_ready()
             machine.mount_shares()
             script = exec_script(project.python_path() if project else [], cwd, bool(requirements), xvfb)
-            return machine.run(["sh", "-c", script, "sh", *command], tty=args.tty)
+            return machine.run(["sh", "-c", script, "sh", *command], tty=args.tty, env=INFO_ENV)
 
 
 def qemu_flags_wanted(flag, app):
